@@ -1,0 +1,23 @@
+{
+  "name": "tailwind-class-audit",
+  "description": "Audit Tailwind CSS 4 classes against the compiled CSS: dead classes, cancelled classes, off-system values.",
+  "owner": {
+    "name": "valitutto"
+  },
+  "plugins": [
+    {
+      "name": "tailwind-class-audit",
+      "description": "Audit and polish Tailwind CSS 4 classes against the compiled CSS and the project's own design system: dead classes, classes another class, stylesheet or attribute cancels, off-system values, repeated class lists, state in template conditionals.",
+      "version": "1.0.0",
+      "source": "./",
+      "skills": ["./skills/tailwind-class-audit"],
+      "author": {
+        "name": "valitutto"
+      },
+      "homepage": "https://github.com/valitutto/tailwind-class-audit",
+      "repository": "https://github.com/valitutto/tailwind-class-audit",
+      "license": "MIT",
+      "keywords": ["skills", "tailwind", "tailwindcss", "css", "audit", "refactor"]
+    }
+  ]
+}
