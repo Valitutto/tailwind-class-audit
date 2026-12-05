@@ -1,9 +1,10 @@
 // Options, from `tailwind-audit.config.json` in the project root, then CLI flags:
-//   --root <dir>         project root (default: current directory)
-//   --css <file>         the compiled Tailwind 4 CSS (required unless one of the usual paths exists)
-//   --prefix <p|none>    Tailwind prefix (`tw` for `tw:flex`); default: detected from the compiled CSS
-//   --include <a,b>      source folders to scan (default: the usual ones that exist)
-//   --exclude <a,b>      paths to leave out, matched as substrings of the path from the root (`campaign`, `legacy/`)
+//   --root <dir>            project root (default: current directory)
+//   --css <file>            the compiled Tailwind 4 CSS (required unless one of the usual paths exists)
+//   --prefix <p|none|auto>  Tailwind prefix (`tw` for `tw:flex`); default `auto`: detected from the compiled CSS
+//   --include <a,b>         source folders to scan (default: the usual ones that exist)
+//                           every .css file under the root is read anyway for the class names it defines
+//   --exclude <a,b>         paths to leave out, matched as substrings of the path from the root (`campaign`, `legacy/`)
 import fs from "node:fs";
 import path from "node:path";
 
@@ -38,7 +39,13 @@ export function loadConfig(argv = process.argv.slice(2)) {
   const cli = flags(argv);
   const root = path.resolve(cli.root ?? process.cwd());
   const file = path.join(root, "tailwind-audit.config.json");
-  const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  let saved = {};
+  try {
+    if (fs.existsSync(file)) saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    console.error(`${file}: ${e.message}`);
+    process.exit(2);
+  }
   const opt = { ...saved, ...cli };
 
   const css = opt.css ?? USUAL_CSS.find((p) => fs.existsSync(path.join(root, p)));

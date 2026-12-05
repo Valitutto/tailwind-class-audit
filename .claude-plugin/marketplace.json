@@ -8,7 +8,7 @@
     {
       "name": "tailwind-class-audit",
       "description": "Audit and polish Tailwind CSS 4 classes against the compiled CSS and the project's own design system: dead classes, classes another class, stylesheet or attribute cancels, off-system values, repeated class lists, state in template conditionals.",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "source": "./",
       "skills": ["./skills/tailwind-class-audit"],
       "author": {

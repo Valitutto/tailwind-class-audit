@@ -40,7 +40,8 @@ const expand = (prop) => (SHORTHANDS[prop] ? SHORTHANDS[prop].flatMap(expand) : 
 const unescape = (s) => s.replace(/\\(.)/g, "$1");
 const NAME = String.raw`(?:\\.|[\w-]|[^\x00-\x7F])+`;
 
-/** @returns {Map<string, Map<string, Set<string>>>} class -> condition -> longhand properties */
+/** @returns {Map<string, Map<string, Map<string, { value: string, order: number }>>>}
+ *  class -> condition -> longhand property -> its value and the rule's position in the CSS (later wins) */
 export function loadIndex({ cssText, prefix }) {
   const root = parseCss(cssText);
   // `.tw\:flex` in the CSS: the prefix is followed by an escaped colon
@@ -72,17 +73,19 @@ export function loadIndex({ cssText, prefix }) {
   };
 
   const classes = new Map();
+  let order = 0;
   walk(root, (rule) => {
     if (rule.type !== "rule") return;
+    order++;
     const chain = [];
     for (let p = rule.parent; p && p.type !== "root"; p = p.parent) {
       if (p.type === "atrule" && /keyframes/.test(p.name)) return;
       if (p.type === "atrule" && p.name !== "layer") chain.unshift(`@${p.name} ${p.params}`);
     }
-    const props = new Set();
+    const props = new Map();
     for (const d of rule.nodes) {
       if (d.type !== "decl" || (!d.prop.startsWith("--") && isPlumbing(d.value))) continue;
-      expand(d.prop).forEach((p) => props.add(p + (d.important ? " !important" : "")));
+      expand(d.prop).forEach((p) => props.set(p + (d.important ? " !important" : ""), d.value.trim()));
     }
     for (const sel of selectorsOf(rule)) {
       // The styled element's class is the last one: `:where(.group):hover .group-hover\:x`
@@ -93,8 +96,8 @@ export function loadIndex({ cssText, prefix }) {
       if (!props.size) continue;
       const ctx = `${chain.join(" ")} | ${sel.replace(m[0], "&")}`.trim();
       const ctxs = classes.get(name);
-      if (!ctxs.has(ctx)) ctxs.set(ctx, new Set());
-      props.forEach((p) => ctxs.get(ctx).add(p));
+      if (!ctxs.has(ctx)) ctxs.set(ctx, new Map());
+      props.forEach((value, p) => ctxs.get(ctx).set(p, { value, order }));
     }
   });
   return classes;

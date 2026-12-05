@@ -28,7 +28,9 @@ A class Tailwind doesn't know generates nothing, silently.
 ## B. Cancelled by another class (`scripts/conflicts.mjs`)
 
 Two classes set the same property under the same condition: the one later in the compiled CSS wins (a variant with
-an attribute selector, `data-*:` or `aria-*:`, wins by specificity anywhere).
+an attribute selector, `data-*:` or `aria-*:`, wins by specificity anywhere). Each line ends in `wins: <class>`,
+plus `same value` when both compile to the same text (the loser is redundant there; `2px` and `calc(…)` count as
+different, so read the values when a line looks redundant).
 
 - **Remove the loser when it adds nothing:** a utility that already contains it (a custom `@utility container`
   with `mx-auto px-4` plus `px-4`), a shorthand fully overridden (`m-0 my-8` on headings with no side margins),
@@ -47,7 +49,9 @@ an attribute selector, `data-*:` or `aria-*:`, wins by specificity anywhere).
 A component's own stylesheet, a base layer or a library already sets the property, often with `!important` or
 unlayered (unlayered CSS beats every Tailwind layer). Find: grep the element's non-Tailwind classes in the CSS
 (`grep -rn '\.btn--active' src`). Case: `block` on a button that `.btn--active { display: block !important }`
-already shows.
+already shows; `transition-colors` on a button whose own class sets `transition: none` on purpose (remove the
+utility, keep the rule and its reason). A class set from a template expression (`{{ colors }}`) is still a class:
+find the values it can take and grep those.
 
 ## D. Cancelled by an attribute
 

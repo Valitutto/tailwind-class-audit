@@ -11,11 +11,21 @@ const classes = loadIndex(cfg);
 const { prefix } = cfg;
 
 // Classes the project's other stylesheets define (its own components, a library's), and inline <style> blocks
-const ownCss = sourceFiles(cfg, { withSkipped: true })
+const ownCss = [
+  ...new Set([
+    ...sourceFiles(cfg, { withSkipped: true }),
+    // Every stylesheet under the root, wherever it lives (assets/, styles/…): only its class names, never scanned as markup
+    ...sourceFiles({ ...cfg, include: [cfg.root], extensions: [".css"] }, { withSkipped: true }),
+  ]),
+]
   .map((f) => fs.readFileSync(f, "utf8"))
+  // Another Tailwind build (a committed assets/tailwind.css) defines every class it ever saw: it would hide them all
+  .filter((src) => !/^(?:\uFEFF|\s|@charset[^;]*;)*\/\*! tailwindcss/.test(src))
   .join("\n");
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const ownClass = (name) => new RegExp(`\\.${escapeRe(name)}(?![\\w-])`).test(ownCss);
+// The stylesheet escapes what isn't a name character: `w-1/2` is written `.w-1\/2`
+const ownClass = (name) =>
+  new RegExp(`\\.${escapeRe(name.replace(/[^\w\-\u0080-\uffff]/g, "\\$&"))}(?![\\w-])`).test(ownCss);
 
 // Without a prefix only what looks like Tailwind is judged: a variant, an arbitrary value, or a utility root
 const ROOTS =

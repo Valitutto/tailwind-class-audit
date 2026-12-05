@@ -46,9 +46,8 @@ node <skill>/scripts/conflicts.mjs   --css /tmp/tw-audit.css    # same property,
 
 Flags (or a `tailwind-audit.config.json` in the project root with the same keys): `--css`, `--prefix <p|none>`
 (detected from the CSS by default), `--include src,app` (default: the usual source folders that exist), `--exclude
-campaign,legacy/` (substrings of the path), `--root`. `--include` must cover every folder that holds templates or
-stylesheets, or a class a page's own CSS defines shows up as a missing prefix. Keep only the output lines inside the
-scope.
+campaign,legacy/` (substrings of the path), `--root`. `--include` must cover every folder that holds templates; every
+`.css` file under the root counts as defining classes wherever it lives. Keep only the output lines inside the scope.
 
 Done when: both ran on a fresh build and their output for the scope is in hand.
 

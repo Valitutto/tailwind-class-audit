@@ -40,13 +40,14 @@ node skills/tailwind-class-audit/scripts/conflicts.mjs   --css /tmp/tw-audit.css
 | Flag | Default |
 |---|---|
 | `--css <file>` | the first of `dist/output.css`, `dist/style.css`, `build/output.css`, `public/output.css`, `assets/style.css` |
-| `--prefix <p\|none>` | detected from the compiled CSS |
+| `--prefix <p\|none\|auto>` | `auto`: detected from the compiled CSS |
 | `--include <a,b>` | the usual source folders that exist (`src`, `app`, `components`, `pages`, `templates`…) |
 | `--exclude <a,b>` | nothing; substrings of the path from the root (`campaign`, `legacy/`) |
 | `--root <dir>` | the current directory |
 
 The same keys can live in a `tailwind-audit.config.json` at the project root. `--include` should cover every folder
-with templates or stylesheets: a class only a page's own CSS defines is otherwise reported as a missing prefix.
+with templates. Every `.css` file under the root (outside `node_modules`, `dist`, `build`, `vendor`…, the compiled
+CSS and any other Tailwind build) counts as defining classes, without its folder being scanned as markup.
 Excluded files are not reported, but their stylesheets still count as defining classes.
 
 Sources read: `class="…"`, `className="…"` / `{"…"}` / `` {`…`} ``, `class: '…'`, `@apply` in CSS, and with a prefix
