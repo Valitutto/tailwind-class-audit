@@ -1,2 +1,6 @@
 @import "tailwindcss" prefix(tw);
 @source "./";
+
+@utility field {
+  @apply tw:rounded tw:border tw:bg-white;
+}

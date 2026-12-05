@@ -1,4 +1,5 @@
 /*! tailwindcss v4.3.5 | MIT License | https://tailwindcss.com */
+@layer properties;
 @layer theme, base, components, utilities;
 @layer theme {
   :root, :host {
@@ -7,6 +8,7 @@
       "Segoe UI Symbol", "Noto Color Emoji";
     --tw-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
       "Courier New", monospace;
+    --tw-color-white: #fff;
     --tw-spacing: 0.25rem;
     --tw-default-font-family: var(--tw-font-sans);
     --tw-default-mono-font-family: var(--tw-font-mono);
@@ -173,6 +175,16 @@
   .tw\:items-center {
     align-items: center;
   }
+  .tw\:rounded {
+    border-radius: 0.25rem;
+  }
+  .tw\:border {
+    border-style: var(--tw-border-style);
+    border-width: 1px;
+  }
+  .tw\:bg-white {
+    background-color: var(--tw-color-white);
+  }
   .tw\:p-2 {
     padding: calc(var(--tw-spacing) * 2);
   }
@@ -185,6 +197,18 @@
   @media (hover: hover) {
     :is(:where(.tw\:group\/used):hover .tw\:group-hover\/used\:underline) {
       text-decoration-line: underline;
+    }
+  }
+}
+@property --tw-border-style {
+  syntax: "*";
+  inherits: false;
+  initial-value: solid;
+}
+@layer properties {
+  @supports ((-webkit-hyphens: none) and (not (margin-trim: block))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) {
+    *, ::before, ::after, ::backdrop {
+      --tw-border-style: solid;
     }
   }
 }

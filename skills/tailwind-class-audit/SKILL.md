@@ -40,29 +40,36 @@ Build the CSS with the project's own command, or straight from its entry file:
 
 ```sh
 npx @tailwindcss/cli -i <entry.css> -o /tmp/tw-audit.css
-node <skill>/scripts/dead-classes.mjs --css /tmp/tw-audit.css   # classes that generate nothing
-node <skill>/scripts/conflicts.mjs   --css /tmp/tw-audit.css    # same property, same condition, one element
+node <skill>/scripts/audit.mjs --css /tmp/tw-audit.css   # the three checks below, in one pass
 ```
+
+Each check also runs on its own: `dead-classes.mjs` (classes that do nothing: unknown, typos, stale build, no
+effect), `conflicts.mjs` (same property, same condition, one element; a class written twice), `design-system.mjs`
+(arbitrary values, Tailwind 3 syntax, classes one shorter class gives, lists that repeat an `@utility`).
 
 Flags (or a `tailwind-audit.config.json` in the project root with the same keys): `--css`, `--prefix <p|none>`
 (detected from the CSS by default), `--include src,app` (default: the usual source folders that exist), `--exclude
-campaign,legacy/` (substrings of the path), `--root`. `--include` must cover every folder that holds templates; every
-`.css` file under the root counts as defining classes wherever it lives. Keep only the output lines inside the scope.
+campaign,legacy/` (substrings of the path), `--root`, `--changed <base>` (only files changed since the base: use it
+when the scope is the diff), `--input <entry.css>` (found by default: with the project's `@tailwindcss/node`,
+Tailwind itself says which classes exist), `--fix` (applies the safe fixes: a repeated class, an arbitrary value a
+step gives exactly, Tailwind 3 syntax; review the diff), `--json`. `--include` must cover every folder that holds
+templates; every `.css` file under the root counts as defining classes wherever it lives. Keep only the output lines
+inside the scope. Exit code 1 means findings, not a crash; 2 is a usage error.
 
-Done when: both ran on a fresh build and their output for the scope is in hand.
+Done when: the checks ran on a fresh build and their output for the scope is in hand.
 
 ## 3. Triage every finding
 
-Each line ends in one verdict, fixed or kept with a reason. `references/checks.md` sections A and B list the
-verdicts that recur (toggled classes, deliberate overrides, partial overrides).
+Each line ends in one verdict, fixed or kept with a reason. `references/checks.md` sections A, B, E and F list the
+verdicts that recur (toggled classes, deliberate overrides, partial overrides, values kept on purpose).
 
 Done when: no checker line in scope is left without a verdict.
 
 ## 4. Apply the manual checks
 
-The checkers only compare classes with classes. Walk `references/checks.md` sections C to I over every file in
-scope: cancelled by a stylesheet or an attribute, off-system values, lists that repeat an `@utility`, state in
-template conditionals, `prose`, doubled lines, resting shadows.
+The checkers only compare classes with classes and with the theme. Walk `references/checks.md` sections C to I over
+every file in scope: cancelled by a stylesheet or an attribute, theme values the rules retire, lists that repeat part
+of an `@utility`, state in template conditionals, `prose`, doubled lines, resting shadows.
 
 Done when: every section has been applied to every file in scope.
 
@@ -72,7 +79,7 @@ Done when: every section has been applied to every file in scope.
 2. List the classes the build adds and removes, and justify each added one (prefix `tw` shown; drop `tw\\:` for
    none): `diff <(grep -oE '^\s*\.tw\\:[^ {,]+' /tmp/tw-before.css | sort -u) <(grep -oE '^\s*\.tw\\:[^ {,]+' /tmp/tw-audit.css | sort -u)`,
    with `/tmp/tw-before.css` built before the first edit.
-3. Rerun both checkers: the scope's fixed lines are gone, no new line appeared.
+3. Rerun `audit.mjs`: the scope's fixed lines are gone, no new line appeared.
 4. A test that asserted a removed class asserts the behaviour instead (the attribute or state that drives it).
 5. A lesson the next session needs goes into the project's agent instructions (`AGENTS.md` or `CLAUDE.md`).
 

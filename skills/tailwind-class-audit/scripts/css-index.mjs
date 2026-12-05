@@ -3,21 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseCss, walk } from "./css-parse.mjs";
 
+const SIDES = ["top", "right", "bottom", "left"];
+// shortcut: logical start/end read as left/right (a left-to-right page); an RTL page swaps them, upgrade if one is audited
+const AXES = {
+  "": SIDES, "-inline": ["left", "right"], "-block": ["top", "bottom"],
+  "-inline-start": ["left"], "-inline-end": ["right"], "-block-start": ["top"], "-block-end": ["bottom"],
+};
 const SHORTHANDS = {
-  padding: ["padding-top", "padding-right", "padding-bottom", "padding-left"],
-  "padding-inline": ["padding-left", "padding-right"],
-  "padding-block": ["padding-top", "padding-bottom"],
-  margin: ["margin-top", "margin-right", "margin-bottom", "margin-left"],
-  "margin-inline": ["margin-left", "margin-right"],
-  "margin-block": ["margin-top", "margin-bottom"],
-  inset: ["top", "right", "bottom", "left"],
-  "inset-inline": ["left", "right"],
-  "inset-block": ["top", "bottom"],
-  "border-width": ["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
-  "border-inline-width": ["border-left-width", "border-right-width"],
-  "border-block-width": ["border-top-width", "border-bottom-width"],
-  "border-color": ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
-  "border-style": ["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
   "border-radius": [
     "border-top-left-radius",
     "border-top-right-radius",
@@ -35,15 +27,118 @@ const SHORTHANDS = {
   "grid-column": ["grid-column-start", "grid-column-end"],
   "grid-row": ["grid-row-start", "grid-row-end"],
 };
+// padding, padding-inline, padding-inline-start…, the same for margin, scroll-*, inset and border-*-width/color/style
+for (const [axis, sides] of Object.entries(AXES)) {
+  for (const p of ["padding", "margin", "scroll-padding", "scroll-margin"])
+    SHORTHANDS[p + axis] = sides.map((s) => `${p}-${s}`);
+  SHORTHANDS[`inset${axis}`] = sides;
+  for (const k of ["width", "color", "style"]) SHORTHANDS[`border${axis}-${k}`] = sides.map((s) => `border-${s}-${k}`);
+}
 
-const expand = (prop) => (SHORTHANDS[prop] ? SHORTHANDS[prop].flatMap(expand) : [prop]);
+export const expand = (prop) => (SHORTHANDS[prop] ? SHORTHANDS[prop].flatMap(expand) : [prop]);
 const unescape = (s) => s.replace(/\\(.)/g, "$1");
 const NAME = String.raw`(?:\\.|[\w-]|[^\x00-\x7F])+`;
 
-/** @returns {Map<string, Map<string, Map<string, { value: string, order: number }>>>}
- *  class -> condition -> longhand property -> its value and the rule's position in the CSS (later wins) */
-export function loadIndex({ cssText, prefix }) {
-  const root = parseCss(cssText);
+/** Every class name a stylesheet (or a `<style>` block, a `querySelector`) mentions */
+export const cssClassNames = (text) =>
+  new Set([...text.matchAll(new RegExp(String.raw`\.(${NAME})`, "g"))].map((m) => unescape(m[1])));
+
+// <style>, and Liquid's {% style %} / {% stylesheet %} (Shopify sections)
+const STYLE =
+  /<style\b[^>]*>[\s\S]*?<\/style>|\{%-?\s*style(?:sheet)?\s*-?%\}[\s\S]*?\{%-?\s*endstyle(?:sheet)?\s*-?%\}/g;
+// querySelector(".x"), closest(".x"), matches(".x"), $(".x")
+const SELECTOR_CALL = /(?:\b(?:querySelector(?:All)?|closest|matches)|\$)\(\s*(["'`])(.*?)\1/g;
+/** The CSS a file holds: all of a stylesheet; a template's or a script's `<style>` blocks and selector strings, not
+ *  its text (`item.title`, `www.site.com`, Angular's `[class.x]` define no class) */
+export const cssOf = (file, src) =>
+  file.endsWith(".css")
+    ? src
+    : [...[...src.matchAll(STYLE)].map((m) => m[0]), ...[...src.matchAll(SELECTOR_CALL)].map((m) => m[2])].join("\n");
+
+// Each file is read once, however many scripts or passes ask for it
+const sources = new Map();
+export const readSource = (file) => {
+  if (!sources.has(file)) sources.set(file, fs.readFileSync(file, "utf8"));
+  return sources.get(file);
+};
+
+/** A class token as a whole word of a class list (an attribute, a literal, an `@apply …;`): not the `p-4` inside
+ *  `md:p-4` or `p-4.5` */
+export const tokenRe = (token) => {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(String.raw`(?<![^\s"'\x60{}>%])${escaped}(?![^\s"'\x60{}<%;])`, "g");
+};
+
+/** `tw:md:-mt-[12px]!` -> variants `tw:md:`, base `-mt-[12px]!`, bare `-mt-[12px]`, bang `!` (Tailwind 4 writes it
+ *  last, Tailwind 3 first): cut at the last colon outside brackets */
+export function splitVariants(token) {
+  let depth = 0;
+  let cut = 0;
+  for (let i = 0; i < token.length; i++) {
+    if (token[i] === "[" || token[i] === "(") depth++;
+    else if (token[i] === "]" || token[i] === ")") depth--;
+    else if (token[i] === ":" && depth === 0) cut = i + 1;
+  }
+  const base = token.slice(cut);
+  const bare = base.replace(/^!|!$/, "");
+  return { variants: token.slice(0, cut), base, bare, bang: bare === base ? "" : "!" };
+}
+
+/** @returns {Map<string, Map<string, Map<string, { value: string, important: boolean, order: number }>>>}
+ *  class -> condition -> longhand property -> its value, `!important`, and the rule's position in the CSS (later
+ *  wins between two of the same importance) */
+export const loadIndex = once(buildIndex);
+
+/** The condition of a rule with no media query and no state: the element itself */
+export const BASE = "| &";
+
+// audit.mjs runs every check on one config: what they share is built once per config
+function once(build) {
+  const built = new WeakMap();
+  return (cfg) => {
+    if (!built.has(cfg)) built.set(cfg, build(cfg));
+    return built.get(cfg);
+  };
+}
+
+/** The compiled CSS, parsed */
+export const compiledCss = once((cfg) => parseCss(cfg.cssText));
+
+/** Every stylesheet under the root, wherever it lives (assets/, styles/…), --exclude ones too */
+export const stylesheets = once((cfg) =>
+  sourceFiles({ ...cfg, include: [cfg.root], extensions: [".css"] }, { withSkipped: true }),
+);
+
+/** A rule's declarations by longhand property; `skip` drops some (Tailwind's plumbing) */
+export function declarations(nodes, skip = () => false) {
+  const props = new Map();
+  for (const d of nodes)
+    if (d.type === "decl" && !skip(d))
+      expand(d.prop).forEach((p) => props.set(p, { value: d.value.trim(), important: d.important }));
+  return props;
+}
+
+/** What the base layer gives an element by its tag (`hr { border-top-width: 1px }` in preflight): tag -> properties */
+export const tagStyles = once((cfg) => {
+  const tags = new Map();
+  walk(compiledCss(cfg), (rule) => {
+    // The base layer, or the entry CSS's own rules outside any layer (`nav { display: flex }`)
+    if (rule.type !== "rule" || !(rule.parent.type === "root" || rule.parent.params === "base")) return;
+    const props = declarations(rule.nodes);
+    for (const sel of rule.selectors) {
+      // `hr`, or a tag narrowed by attributes (`input:where([type='text'])` in @tailwindcss/forms): counted for the tag
+      const tag = sel.match(/^([a-z][\w-]*)(?=$|:where\()/)?.[1];
+      if (!tag) continue;
+      if (!tags.has(tag)) tags.set(tag, new Map());
+      props.forEach((decl, p) => tags.get(tag).set(p, decl));
+    }
+  });
+  return tags;
+});
+
+function buildIndex(cfg) {
+  const { prefix } = cfg;
+  const root = compiledCss(cfg);
   // `.tw\:flex` in the CSS: the prefix is followed by an escaped colon
   const classRe = new RegExp(String.raw`\.(${prefix ? String.raw`${prefix}\\:` : ""}${NAME})`, "g");
 
@@ -80,16 +175,19 @@ export function loadIndex({ cssText, prefix }) {
     const chain = [];
     for (let p = rule.parent; p && p.type !== "root"; p = p.parent) {
       if (p.type === "atrule" && /keyframes/.test(p.name)) return;
-      if (p.type === "atrule" && p.name !== "layer") chain.unshift(`@${p.name} ${p.params}`);
+      // `md:` is `(width >= 48rem)`, `min-[768px]:` is `(width >= 768px)`: one unit makes them the same condition
+      if (p.type === "atrule" && p.name !== "layer")
+        chain.unshift(`@${p.name} ${p.params.replace(/(\d*\.?\d+)px\b/g, (_, n) => `${n / 16}rem`)}`);
     }
-    const props = new Map();
-    for (const d of rule.nodes) {
-      if (d.type !== "decl" || (!d.prop.startsWith("--") && isPlumbing(d.value))) continue;
-      expand(d.prop).forEach((p) => props.set(p + (d.important ? " !important" : ""), d.value.trim()));
-    }
+    const props = declarations(rule.nodes, (d) => !d.prop.startsWith("--") && isPlumbing(d.value));
     for (const sel of selectorsOf(rule)) {
-      // The styled element's class is the last one: `:where(.group):hover .group-hover\:x`
-      const m = [...sel.matchAll(classRe)].at(-1);
+      // The styled element's class is the last one (`:where(.group):hover .group-hover\:x`), once the classes of
+      // other elements are dropped: `:where(.dark, .dark *)`, `:has(.x)`, `:not(.x)` stuck to a class. A leading
+      // `:where(.space-y-4 > …)` holds the class itself. An arbitrary variant styling a descendant
+      // (`.\[\&_\.foo\]\:p-2 .foo`) is the class whose name holds the `&`
+      const own = sel.replace(/(?<=[^\s(,>~+]):(?:where|has|not)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)/g, "");
+      const found = [...own.matchAll(classRe)];
+      const m = found.find((x) => x[1].includes("\\&")) ?? found.at(-1);
       if (!m) continue;
       const name = unescape(m[1]);
       if (!classes.has(name)) classes.set(name, new Map());
@@ -97,7 +195,7 @@ export function loadIndex({ cssText, prefix }) {
       const ctx = `${chain.join(" ")} | ${sel.replace(m[0], "&")}`.trim();
       const ctxs = classes.get(name);
       if (!ctxs.has(ctx)) ctxs.set(ctx, new Map());
-      props.forEach((value, p) => ctxs.get(ctx).set(p, { value, order }));
+      props.forEach((decl, p) => ctxs.get(ctx).set(p, { ...decl, order }));
     }
   });
   return classes;
@@ -120,58 +218,203 @@ export function sourceFiles({ root, include, excluded, extensions, cssPath, skip
   return [...out].filter((p) => withSkipped || !skipped(p));
 }
 
-const lineOf = (src, index) => src.slice(0, index).split("\n").length;
-
-// Template expressions say nothing about classes the scripts can check, nor does a name built from one
-// (`text-block--{{ size }}`): drop the whole glued token
-const stripExpressions = (v) =>
-  v.replace(/[^\s"'`]*(?:\{\{.*?\}\}|\$\{.*?\}|<\?(?:php|=)?.*?\?>|<%=?.*?%>)[^\s"'`]*/gs, " ");
-
-// A `{% if %}` class value is one list per path: the classes outside any tag, plus each branch on its own (an `if`
-// and its `else` never meet on the page). Liquid, Jinja, Twig, Nunjucks
-function variants(value) {
-  value = stripExpressions(value);
-  const base = [];
-  const branches = [];
-  let depth = 0;
-  let current = null;
-  for (const part of value.split(/(\{%-?.*?-?%\})/s)) {
-    const tag = part.match(/^\{%-?\s*(\w+)/)?.[1];
-    if (tag) {
-      if (/^(if|unless|case|for)$/.test(tag)) {
-        depth++;
-        if (depth === 1) branches.push((current = []));
-      } else if (/^(elsif|elif|else|when)$/.test(tag) && depth === 1) branches.push((current = []));
-      else if (/^end/.test(tag)) depth = Math.max(0, depth - 1);
-      continue;
+// The line of a position, by binary search over the line starts (a big template has thousands of matches)
+function lineIndex(src) {
+  const starts = [0];
+  for (let i = src.indexOf("\n"); i !== -1; i = src.indexOf("\n", i + 1)) starts.push(i + 1);
+  return (index) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= index) lo = mid;
+      else hi = mid - 1;
     }
-    const tokens = part.split(/\s+/).filter(Boolean);
-    (depth === 0 ? base : (current ?? base)).push(...tokens);
-  }
-  return branches.length ? branches.map((b) => [...base, ...b]) : [base];
+    return lo + 1;
+  };
 }
 
-/** @returns {Array<{ file, line, lists: string[][], kind: "markup" | "apply" | "string" }>} */
-export function classLists(cfg) {
+// Template expressions say nothing about classes the scripts can check, nor does a name built from one
+// (`text-block--{{ size }}`): drop the whole glued token. A token ending in `-` is half a name too, the other half
+// joined with `+` (`"text-" + size`): no Tailwind class ends in `-`
+const stripExpressions = (v) =>
+  v
+    .replace(/[^\s"'`]*(?:\{\{.*?\}\}|\$\{.*?\}|<\?(?:php|=)?.*?\?>|<%=?.*?%>)[^\s"'`]*/gs, " ")
+    .replace(/[^\s"'`]*-(?=[\s"'`]|$)/g, " ");
+
+// Branch tags: `{% if %}` (Liquid, Jinja, Twig, Nunjucks), `@if(…)` (Blade), `<% if %>` (ERB), `<?php if: ?>`
+const TAGS =
+  /(\{%-?.*?-?%\}|@(?:if|elseif|unless)\s*\((?:[^()]|\([^()]*\))*\)|@(?:else|endif|endunless)\b|<%-?\s*(?:if|elsif|else|unless|end)\b.*?%>|<\?php\s+(?:if|elseif|else|endif)\b.*?\?>)/s;
+
+// Only the end of a branch closes it: `{% endcomment %}` or `{% endcapture %}` inside an `if` doesn't
+const CLOSE = /^end(?:if|unless|case|for)?$/; // bare `end`: ERB
+
+// A class value with branch tags is one list per path through them: an `if` and its `else` never meet on the page,
+// at any depth, while sibling blocks do
+export function variants(value) {
+  // Odd parts are the tags `split` captured; expressions are stripped from the text between them
+  const parts = value.split(TAGS).map((part, k) => (k % 2 ? part : stripExpressions(part)));
+  const tagOf = (k) => (k % 2 ? parts[k].match(/^(?:\{%-?|@|<%-?|<\?php)\s*(\w+)/)[1] : undefined);
+  // shortcut: paths cut at 256, so a value with 9+ sibling if/else blocks is checked only in part
+  const join = (paths, alts) => paths.flatMap((p) => alts.map((a) => [...p, ...a])).slice(0, 256);
+  let i = 0;
+  // Paths up to the next branch tag (`else`, `when`, `end…`), left at parts[i]
+  const sequence = () => {
+    let paths = [[]];
+    for (; i < parts.length; i++) {
+      const tag = tagOf(i);
+      if (!tag) paths = join(paths, [parts[i].split(/\s+/).filter(Boolean)]);
+      else if (/^(if|unless|case|for)$/.test(tag)) {
+        i++;
+        const alts = [];
+        for (;;) {
+          alts.push(...sequence());
+          const next = i < parts.length ? tagOf(i) : undefined;
+          if (!next || CLOSE.test(next)) break;
+          i++;
+        }
+        paths = join(paths, alts);
+      } else if (/^(elsif|elif|elseif|else|when)$/.test(tag) || CLOSE.test(tag)) return paths;
+    }
+    return paths;
+  };
+  let paths = [[]];
+  // A stray `else` or `end…` (unbalanced markup) only separates tokens
+  for (; i < parts.length; i++) paths = join(paths, sequence());
+  return paths;
+}
+
+// class="…", className="…", className={"…"}, class: '…' (Liquid filters, object literals); a `{% %}` or `{{ }}` tag
+// inside the value may hold the same quote (`{% if t == "x" %}`). The three branches never overlap, so an unclosed
+// attribute fails in linear time instead of backtracking through every tag
+const CLASS_ATTR =
+  /\bclass(?:Name)?\s*(?:=|:)\s*\{?\s*(["'`])((?:\{%(?:(?!%\})[\s\S])*%\}|\{\{(?:(?!\}\})[\s\S])*\}\}|(?!\1|\{[{%])[\s\S])*?)\1/g;
+
+// Index just past the bracket that closes the one at `open`, skipping strings and comments (a `don't` in one would
+// open a string); -1 when it never closes
+function closing(src, open) {
+  const pairs = { "(": ")", "[": "]", "{": "}" };
+  const stack = [];
+  // The last character of the next `end`: the loop's i++ steps past it
+  const skipTo = (from, end) => {
+    const at = src.indexOf(end, from);
+    return at === -1 ? src.length : at + end.length - 1;
+  };
+  for (let i = open; i < src.length; i++) {
+    const c = src[i];
+    if (c === "/" && src[i + 1] === "/") i = skipTo(i, "\n");
+    else if (c === "/" && src[i + 1] === "*") i = skipTo(i + 2, "*/");
+    else if (c === '"' || c === "'" || c === "`") {
+      for (i++; i < src.length && src[i] !== c; i++) if (src[i] === "\\") i++;
+    } else if (pairs[c]) stack.push(pairs[c]);
+    else if (c === stack.at(-1)) {
+      stack.pop();
+      if (!stack.length) return i + 1;
+    }
+  }
+  return -1;
+}
+
+// The string literals of an expression (`active ? "p-2" : "p-4"`, `{ "p-2": on }`, `cn("a", b && "c")`), one list
+// each: which of them apply together depends on values the scripts can't see. Comments are matched only to be
+// dropped, so the quote in a `// don't` opens no string
+const LITERAL = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|(["'`])((?:\\.|(?!\1)[^\\])*)\1/g;
+const literals = (text) =>
+  [...text.matchAll(LITERAL)].filter((m) => m[1]).map((m) => ({
+    index: m.index,
+    length: m[0].length,
+    tokens: stripExpressions(m[2]).split(/\s+/).filter(Boolean),
+  }));
+
+// An expression in a class attribute: the classes it adds are unknown
+const EXPRESSION = /\{\{|\$\{|<\?(?:php|=)|<%=/;
+const SCRIPT = /\.(m?[jt]sx?|vue|svelte|astro|mdx|heex|ex)$/;
+// cn() (shadcn), clsx, classnames, cva and tv (variants), tailwind-merge
+const CLASS_CALL = /\b(?:cn|clsx|cx|classnames|classNames|cva|tv|twMerge|twJoin)\s*\(/g;
+// className={…}, class={…} (Svelte), class:list={…} (Astro), when the value isn't a plain string
+const CLASS_EXPRESSION = /\bclass(?:Name|:list)?\s*=\s*\{(?!\s*["'`])/g;
+
+/** @returns {Array<{ file, lists: string[][], kind: "markup" | "expression" | "apply" | "string",
+ *  offsetOf(token, nth?): number, lineOf(token, nth?): number, tag?: string, styled?: boolean, dynamic?: boolean }>}
+ *  `offsetOf` and `lineOf` place a token's nth copy in the list (lists span lines); markup lists also give the
+ *  element's tag, whether it has a `style` attribute, and whether an expression was dropped */
+export const classLists = once(readLists);
+
+function readLists(cfg) {
   const out = [];
   const { prefix, root } = cfg;
   for (const file of sourceFiles(cfg)) {
-    const src = fs.readFileSync(file, "utf8");
+    // Built bundles (`public/js/app.js`) repeat the sources' classes at lines nobody edits
+    if (/\.min\.\w+$/.test(file)) continue;
+    const src = readSource(file);
+    if (/[#@] sourceMappingURL=/.test(src)) continue;
     const rel = path.relative(root, file);
     const ext = path.extname(file);
-    if (ext === ".css") {
-      for (const m of src.matchAll(/@apply\s+([^;]+);/g))
-        out.push({ file: rel, line: lineOf(src, m.index), lists: [m[1].trim().split(/\s+/)], kind: "apply" });
-      continue;
+    const lineAt = lineIndex(src);
+    const push = (index, length, lists, kind, extra) => {
+      // Where a token's nth copy sits in the file, inside this list only (not in the element's text)
+      const offsetOf = (token, nth = 0) => {
+        const re = tokenRe(token);
+        re.lastIndex = index;
+        for (let m, k = 0; (m = re.exec(src)) && m.index < index + length; k++) if (k === nth) return m.index;
+        return -1;
+      };
+      const lineOf = (token, nth = 0) => {
+        const at = offsetOf(token, nth);
+        return lineAt(at === -1 ? index : at);
+      };
+      out.push({ file: rel, lists, kind, ...extra, offsetOf, lineOf });
+    };
+    const pushLiterals = (text, offset) =>
+      literals(text).forEach((l) => l.tokens.length && push(offset + l.index, l.length, [l.tokens], "expression"));
+    const pushCalls = (re) => {
+      for (const m of src.matchAll(re)) {
+        const open = m.index + m[0].length - 1;
+        const end = closing(src, open);
+        if (end > 0) pushLiterals(src.slice(open, end), open);
+      }
+    };
+
+    // @apply in a stylesheet, or in the <style> block of a component
+    const component = /\.(vue|svelte|astro)$/.test(file);
+    const styles = ext === ".css" ? [{ 0: src, index: 0 }] : component ? src.matchAll(STYLE) : [];
+    for (const block of styles)
+      for (const m of block[0].matchAll(/@apply\s+([^;]+);/g))
+        push(block.index + m.index, m[0].length, [m[1].trim().split(/\s+/)], "apply");
+    if (ext === ".css") continue;
+    for (const m of src.matchAll(CLASS_ATTR)) {
+      // :class="…" (Vue, Alpine) holds an expression, not a list
+      if (src[m.index - 1] === ":") pushLiterals(m[2], m.index + m[0].indexOf(m[1]) + 1);
+      // A JS string building HTML ('<i class="' + (on ? 'is-on' : '') + '">'): the value is code, not a list
+      else if (/^\s*["'`]\s*\+|\+\s*["'`]\s*$/.test(m[2])) continue;
+      else {
+        const open = src.slice(src.lastIndexOf("<", m.index), m.index);
+        const close = src.indexOf(">", m.index + m[0].length);
+        push(m.index, m[0].length, variants(m[2]), "markup", {
+          tag: open.match(/^<([\w-]+)/)?.[1]?.toLowerCase(),
+          styled: /\sstyle\s*=/.test(open + src.slice(m.index + m[0].length, close)),
+          dynamic: EXPRESSION.test(m[2]),
+        });
+      }
     }
-    // class="…", className="…", className={"…"}, class: '…' (Liquid filters, object literals)
-    for (const m of src.matchAll(/\bclass(?:Name)?\s*(?:=|:)\s*\{?\s*(["'`])([\s\S]*?)\1/g))
-      out.push({ file: rel, line: lineOf(src, m.index), lists: variants(m[2]), kind: "markup" });
-    // With a prefix, a string made only of prefixed classes is a class list too (classList.add("tw:hidden"), clsx)
-    if (prefix && /\.(m?[jt]sx?|vue|svelte|astro)$/.test(ext)) {
+    // [ngClass]="{ 'p-2': on }" and [class]="…" (Angular) hold an expression; [class.p-2]="on" toggles one class
+    for (const m of src.matchAll(/\[(?:ngClass|class)\]\s*=\s*(["'])([\s\S]*?)\1/g))
+      pushLiterals(m[2], m.index + m[0].indexOf(m[1]) + 1);
+    for (const m of src.matchAll(/\[class\.([^\]\s=]+)\]/g)) push(m.index, m[0].length, [[m[1]]], "expression");
+    if (SCRIPT.test(file)) {
+      pushCalls(CLASS_CALL);
+      pushCalls(CLASS_EXPRESSION);
+    }
+    // class:p-2={on} (Svelte) toggles one class
+    if (ext === ".svelte")
+      for (const m of src.matchAll(/\bclass:(?!list\b)([^\s=>{}"'\/]+)/g))
+        push(m.index, m[0].length, [[m[1]]], "expression");
+    // @class(['p-4', 'font-bold' => $active]) (Blade)
+    if (ext === ".php") pushCalls(/@class\s*\(/g);
+    // With a prefix, a string made only of prefixed classes is a class list too (classList.add("tw:hidden"))
+    if (prefix && SCRIPT.test(file)) {
       const re = new RegExp(String.raw`["'\`]((?:${prefix}:[^\s"'\`]+\s*)+)["'\`]`, "g");
-      for (const m of src.matchAll(re))
-        out.push({ file: rel, line: lineOf(src, m.index), lists: [m[1].trim().split(/\s+/)], kind: "string" });
+      for (const m of src.matchAll(re)) push(m.index, m[0].length, [m[1].trim().split(/\s+/)], "string");
     }
   }
   return out;

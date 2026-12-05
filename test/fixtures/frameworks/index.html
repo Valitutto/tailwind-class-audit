@@ -1,0 +1,5 @@
+<div class="p-3! hover:p-5">important beats hover</div>
+<div class="md:p-2 min-[768px]:p-6">same breakpoint, two units</div>
+<div class="[&_.foo]:p-2">descendant variant</div>
+<input class="text-white! placeholder:text-gray-400" placeholder="a pseudo-element: important doesn't reach it">
+<ul class="p-3! *:p-2 before:p-1 [&_.foo]:p-4 dark:p-5">other elements keep their padding, dark doesn't</ul>

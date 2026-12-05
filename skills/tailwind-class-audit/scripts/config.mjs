@@ -5,8 +5,19 @@
 //   --include <a,b>         source folders to scan (default: the usual ones that exist)
 //                           every .css file under the root is read anyway for the class names it defines
 //   --exclude <a,b>         paths to leave out, matched as substrings of the path from the root (`campaign`, `legacy/`)
+//   --changed <base>        report only files changed since <base>: committed, staged, unstaged or new
+//   --input <file>          the entry CSS (`@import "tailwindcss"`); default: the stylesheet under the root that imports
+//                           it. With the project's @tailwindcss/node, dead-classes.mjs asks Tailwind itself which
+//                           classes exist
+//   --fix                   apply the safe fixes (a repeated class, an arbitrary value a step gives exactly, Tailwind 3
+//                           syntax) to the files, then report as usual
+//   --json                  findings as a JSON array instead of lines
+// Exit code: 0 nothing found, 1 findings, 2 usage error
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const USUAL_SOURCES = [
   "src", "app", "components", "pages", "layouts", "layout", "views", "templates", "resources",
@@ -16,7 +27,7 @@ const USUAL_CSS = ["dist/output.css", "dist/style.css", "build/output.css", "pub
 const EXCLUDED = new Set(["node_modules", ".git", "dist", "build", ".next", ".nuxt", ".svelte-kit", "out", "vendor", "coverage"]);
 const EXTENSIONS = [
   ".html", ".htm", ".liquid", ".jsx", ".tsx", ".js", ".ts", ".mjs", ".vue", ".svelte", ".astro", ".php",
-  ".twig", ".njk", ".erb", ".hbs", ".mdx", ".css",
+  ".twig", ".njk", ".erb", ".hbs", ".mdx", ".css", ".jinja", ".j2", ".cshtml", ".razor", ".heex", ".ex",
 ];
 
 function flags(argv) {
@@ -24,15 +35,23 @@ function flags(argv) {
   for (let i = 0; i < argv.length; i++) {
     const m = argv[i].match(/^--([\w-]+)(?:=(.*))?$/);
     if (!m) continue;
-    out[m[1]] = m[2] ?? argv[++i];
+    // A flag with no value (`--json`, `--prefix --css x`) is `true` rather than eating the next flag
+    out[m[1]] = m[2] ?? (argv[i + 1] === undefined || argv[i + 1].startsWith("--") ? true : argv[++i]);
   }
   return out;
 }
 
-function detectPrefix(css) {
-  // Tailwind 4 writes a prefixed utility as `.tw\:flex`; unprefixed, `.flex`
-  const prefixed = css.match(/\.([a-z][\w-]*)\\:(?:flex|block|hidden|grid|relative|absolute|inline-flex)\s*\{/);
-  return prefixed && !/\n\s*\.flex\s*\{/.test(css) ? prefixed[1] : "";
+export function detectPrefix(css) {
+  // Tailwind 4 writes a prefixed utility as `.tw\:flex`, but a variant (`.md\:flex`) looks the same
+  const candidate = css.match(/\.([a-z][\w-]*)\\:(?:flex|block|hidden|grid|relative|absolute|inline-flex)\s*\{/)?.[1];
+  if (!candidate) return "";
+  // The prefix also goes on Tailwind's theme variables (`--tw-font-sans`), which a project's own `.hidden` or `.grid`
+  // in the same build can't fake
+  const themeVars = (p) => new RegExp(String.raw`--${p}(?:default-font-family|font-sans|spacing)\s*:`).test(css);
+  if (themeVars(`${candidate}-`)) return candidate;
+  if (themeVars("")) return "";
+  // No theme layer: a bare `.flex` rules the prefix out. Minified CSS has no line breaks
+  return /(?:^|[\s,}])\.flex\s*\{/.test(css) ? "" : candidate;
 }
 
 export function loadConfig(argv = process.argv.slice(2)) {
@@ -58,16 +77,114 @@ export function loadConfig(argv = process.argv.slice(2)) {
   }
   const cssPath = path.resolve(root, css);
   const cssText = fs.readFileSync(cssPath, "utf8");
-  const prefix = opt.prefix === undefined || opt.prefix === "auto" ? detectPrefix(cssText) : opt.prefix === "none" ? "" : opt.prefix;
-  const include = (Array.isArray(opt.include) ? opt.include : (opt.include?.split(",") ?? USUAL_SOURCES))
+  const auto = typeof opt.prefix !== "string" || opt.prefix === "auto";
+  const prefix = auto ? detectPrefix(cssText) : opt.prefix === "none" ? "" : opt.prefix;
+  // A list from the config file, a comma-separated string from the CLI; a flag given no value keeps the default
+  const list = (v, fallback) => (Array.isArray(v) ? v : typeof v === "string" ? v.split(",") : fallback);
+  const include = list(opt.include, USUAL_SOURCES)
     .map((d) => path.resolve(root, d.trim()))
     .filter((d) => fs.existsSync(d));
   // Projects that keep templates at the root (plain HTML sites)
   if (!include.length) include.push(root);
 
-  const skip = (Array.isArray(opt.exclude) ? opt.exclude : (opt.exclude?.split(",") ?? []))
+  const skip = list(opt.exclude, [])
     .map((s) => s.trim())
     .filter(Boolean);
 
-  return { root, cssPath, cssText, prefix, include, skip, excluded: EXCLUDED, extensions: EXTENSIONS };
+  if (opt.changed === true) {
+    console.error("--changed needs a base to compare with, e.g. --changed main");
+    process.exit(2);
+  }
+  let changed = null;
+  if (opt.changed) {
+    const git = (...args) =>
+      // quotePath off: `caffè.liquid` comes back as itself, not `"caff\303\250.liquid"`
+      execFileSync("git", ["-c", "core.quotePath=false", ...args], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    try {
+      changed = new Set(
+        [
+          git("diff", "--name-only", "--relative", `${opt.changed}...HEAD`),
+          git("diff", "--name-only", "--relative", "HEAD"),
+          git("ls-files", "--others", "--exclude-standard"),
+        ].flatMap((out) => out.split("\n").filter(Boolean)),
+      );
+    } catch (e) {
+      console.error(`--changed ${opt.changed}: ${e.stderr?.trim() || e.message}`);
+      process.exit(2);
+    }
+  }
+
+  return {
+    root, cssPath, cssText, prefix, include, skip, changed, json: Boolean(opt.json), fix: Boolean(opt.fix),
+    input: typeof opt.input === "string" ? path.resolve(root, opt.input) : null,
+    excluded: EXCLUDED, extensions: EXTENSIONS,
+  };
+}
+
+/** A module or file resolved from the project, as its own imports would (a monorepo's hoisted node_modules
+ *  counts); null when the project doesn't have it */
+export function resolveFromProject(cfg, id) {
+  try {
+    return createRequire(path.join(cfg.root, "package.json")).resolve(id);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a check module is the script node was asked to run, rather than imported by audit.mjs */
+export const isMain = (url) => process.argv[1] && url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+/** Collects a check's findings, one per `file:line key`. A finding with `fix: { at, from, to }` is applied by
+ *  `--fix`: the `from` at offset `at` of its file becomes `to`, or goes when `to` is empty */
+export function reporter(cfg, check, noun) {
+  const found = new Map();
+  return {
+    check,
+    noun,
+    found,
+    add(finding, text, key = text) {
+      if (cfg.changed && !cfg.changed.has(finding.file)) return;
+      // Two elements on one line (a minified template) each keep their fix
+      const id = `${finding.file}:${finding.line} ${key} ${finding.fix?.at ?? ""}`;
+      if (!found.has(id)) found.set(id, { finding, text });
+    },
+  };
+}
+
+/** Applies the fixes of every check at once, prints the findings as lines or `--json` (with their `check` when there
+ *  is more than one), and sets the exit code */
+export function finish(cfg, reports) {
+  const all = reports.flatMap((r) => [...r.found.values()].map((f) => ({ ...f, check: r.check })));
+  const fixed = cfg.fix ? applyFixes(cfg.root, all.map((f) => f.finding)) : 0;
+  const tagged = (f) => (reports.length > 1 ? { check: f.check, ...f.finding } : f.finding);
+  if (cfg.json) console.log(JSON.stringify(all.map(tagged), null, 2));
+  else for (const { finding, text } of all) console.log(`${finding.file}:${finding.line}  ${text}`);
+  for (const r of reports) console.error(`${r.found.size} ${r.noun} (prefix: ${cfg.prefix || "none"})`);
+  if (cfg.fix) console.error(`${fixed} fixed`);
+  process.exitCode = all.length ? 1 : 0;
+}
+
+function applyFixes(root, findings) {
+  let fixed = 0;
+  const byFile = new Map(); // Map.groupBy needs Node 21
+  for (const f of findings) if (f.fix && f.fix.at >= 0) byFile.set(f.file, [...(byFile.get(f.file) ?? []), f.fix]);
+  for (const [file, fixes] of byFile) {
+    const abs = path.join(root, file);
+    let src = fs.readFileSync(abs, "utf8");
+    // From the end of the file back, so each edit leaves the earlier offsets where they were; a token an earlier
+    // fix already changed is left alone
+    for (const { at, from, to } of fixes.sort((a, b) => b.at - a.at)) {
+      if (src.slice(at, at + from.length) !== from) continue;
+      let [start, end] = [at, at + from.length];
+      // A repeated class goes with the space before it, or after it at the start of a line
+      if (!to) {
+        if (/[ \t]/.test(src[start - 1] ?? "")) start--;
+        else if (/[ \t]/.test(src[end] ?? "")) end++;
+      }
+      src = src.slice(0, start) + to + src.slice(end);
+      fixed++;
+    }
+    fs.writeFileSync(abs, src);
+  }
+  return fixed;
 }

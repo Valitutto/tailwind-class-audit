@@ -1,0 +1,6 @@
+@import "tailwindcss" prefix(tw);
+@source "./";
+
+/* the class is only part of these selectors: they don't make tw:hidden or tw:group need a transition */
+[data-search-target="suggestions"].tw\:hidden { transition-duration: 150ms; }
+.tw\:group:hover .rte a { transition-duration: 150ms; }

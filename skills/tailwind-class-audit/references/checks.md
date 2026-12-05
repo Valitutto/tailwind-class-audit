@@ -18,17 +18,34 @@ A class Tailwind doesn't know generates nothing, silently.
   Also reported: an unprefixed token that looks like Tailwind even when no one wrote it with the prefix
   (`place-content-evenly`), and an unprefixed class copied from a framework whose CSS the project doesn't ship (a
   `text-inherit` taken from upstream markup): give it its rule or a utility.
+- **Did you mean:** a name one letter away from a utility or a variant (`itmes-center`, `hovr:flex`) names it. Without
+  a prefix, a token outside the utility roots is reported only then, and only with a dash, so the project's own
+  hooks (`active`, `js-toggle`) stay out. A step off the scale (`gray-1000`) is not a typo.
+- **Tailwind 3 class:** `bg-opacity-50` and the other `*-opacity-*` are gone: the colour's `/50` modifier.
+- **Valid, but not in the build:** Tailwind knows the class but the build didn't see it: a stale build, or a file
+  outside `@source` (or under `@source not`). Needs the project's `@tailwindcss/node` (any Tailwind 4 install has it).
+- **No effect:** a class that needs another on the same element: `items-center`, `justify-*`, `gap-*`, `flex-col`,
+  `grid-cols-*` with nothing making it a flex or grid container; `duration-*`, `ease-*`, `delay-*` with no
+  `transition*`; a border colour with no border width (the base layer counts: preflight gives `hr` one,
+  `@tailwindcss/forms` the inputs); `ring-*` colour with no ring width; `ring-offset-*` with no ring or shadow; a
+  shadow colour with no shadow. Judged only on markup whose every class Tailwind generates, with no expression and no
+  `style` attribute; a display or width coming from a parent's `divide-*` or a framework's JS is still possible. Fix:
+  delete it, or add what it needs if the page shows it should apply (a bug fix: the page changes).
 - **Unused group name:** `group/card` that no `group-*/card:` variant reads, in markup or `@apply`. Fix: delete the
   name (keep a bare `group` if a `group-*:` variant still needs it).
 - **Kept:** a library's or the project's own unprefixed classes (`hidden` toggled by a framework's JS). The script
-  already skips class names any scanned stylesheet or `<style>` defines; widen `--include` if one is missed.
+  skips the class names a stylesheet, a `<style>` or Liquid `{% stylesheet %}` block or a selector string
+  (`querySelector(".x")`, `closest`, `matches`, `$(".x")`) defines; widen `--include` if one is missed. A hook only
+  JS reads through `classList` and no CSS styles is reported: keep it with its reason.
 - Without a prefix only what looks like Tailwind is judged (a variant, an arbitrary value, a utility root such as
-  `bg-`, `text-`, `p-`): a misspelt name outside those roots goes unseen.
+  `bg-`, `text-`, `p-`), or a dashed name one edit from a utility: `hiden` goes unseen.
 
 ## B. Cancelled by another class (`scripts/conflicts.mjs`)
 
-Two classes set the same property under the same condition: the one later in the compiled CSS wins (a variant with
-an attribute selector, `data-*:` or `aria-*:`, wins by specificity anywhere). Each line ends in `wins: <class>`,
+Two classes set the same property under the same condition: the one later in the compiled CSS wins, unless one is
+`!important`. An `!important` class with no condition (`p-3!`) beats the other under every condition on the same
+element: `hover:p-5` next to it never applies (the line says `when` it loses), while `placeholder:` or `*:` style
+something else and still apply. Each line ends in `wins: <class>`,
 plus `same value` when both compile to the same text (the loser is redundant there; `2px` and `calc(…)` count as
 different, so read the values when a line looks redundant).
 
@@ -41,8 +58,13 @@ different, so read the values when a line looks redundant).
   - a partial override: `p-2 pr-3` (`p-2` still sets three sides), `border border-t-2`;
   - grid placement: `col-span-*` with `col-start-*`, `row-span-*` with `row-start-*` (the span keeps its end);
   - gradient stops, a spinner's `border-gray-300 border-t-transparent`.
-- Template branches (`{% if %}` / `{% else %}` in Liquid, Jinja, Twig, Nunjucks) count as separate lists; a class
-  set from an expression (`{{ x }}`, `${x}`, `className={cn(…)}`) is invisible to the script.
+- Template branches (`{% if %}` in Liquid, Jinja, Twig, Nunjucks; `@if` in Blade; `<% if %>` in ERB; `<?php if: ?>`)
+  count as separate lists. In an expression (`cn(…)`, `clsx(…)`, `cva(…)`, a ternary, Vue `:class`) each string
+  literal is its own list: `cn("p-2 p-4")` is reported, `cn("p-2", big && "p-4")` is not (with `tailwind-merge`
+  behind `cn`, that's a deliberate override). A class built from a variable (`{{ x }}`, `${x}`) is invisible.
+
+- **Repeated:** the same class twice in one list. `--fix` drops the copy (not across template branches).
+- Logical sides count as physical ones read left to right: `pl-2 ps-4` is reported. An RTL page swaps them.
 
 ## C. Cancelled by a stylesheet
 
@@ -59,12 +81,37 @@ find the values it can take and grep those.
   `data-*:pointer-events-auto`) beside an `inert` toggle adds nothing. An element hidden by `opacity-0` alone is
   still reachable by Tab: it needs `inert`, not `pointer-events-none`.
 - A toggle to the default value: `opacity-100` added when `opacity-0` comes off, `visible` when `invisible` does.
-- `[hidden]` loses to any `display` utility: an element with both `hidden` attribute and `flex` shows.
+- Tailwind 4's preflight sets `[hidden] { display: none !important }`: the `hidden` attribute beats any `display`
+  utility, so `flex` on an element with `hidden` applies only once the attribute comes off (that's the usual toggle,
+  keep it). `hidden="until-found"` is the exception. Without preflight, the utility wins and the element shows.
 Find: `grep -rn 'inert\|pointer-events\|opacity-100' src` and pair them up.
 
 ## E. Off-system values
 
-Every value is one of the project's steps: the `@theme` tokens in its entry CSS, the scale its rules name. Candidates:
+Every value is one of the project's steps: the `@theme` tokens in its entry CSS, the scale its rules name.
+
+`scripts/design-system.mjs` reports every arbitrary size or colour (`text-[13px]`, `p-[12px]`, `bg-[#ff5500]`,
+`rounded-[10px]`): `use <class>` when a token or a spacing step gives the same value (swap it, after the line-height
+check below), `no theme token` when none does, with the nearest token (bring it to that step, or keep it with a
+comment). Colours are compared in OKLab: a hex value finds an `oklch()` token, `use` when they are the same colour
+(ΔE under 0.5), `nearest` with the ΔE otherwise (about 2 is a just visible difference).
+
+Also reported, all fixed by `--fix`:
+- an arbitrary value Tailwind 4 writes bare: `z-[50]` is `z-50`, `duration-[250ms]` is `duration-250`,
+  `opacity-[0.5]` is `opacity-50`, `grid-cols-[repeat(3,minmax(0,1fr))]` is `grid-cols-3`, `border-[2px]` is
+  `border-2`, `bg-[var(--brand)]` is `bg-(--brand)`;
+- Tailwind 3 syntax: `!p-2` is `p-2!`, `flex-shrink-0` is `shrink-0`, `flex-grow` is `grow`, `overflow-ellipsis` is
+  `text-ellipsis`, `decoration-slice` is `box-decoration-slice`.
+
+`--fix` leaves a `text-*` size (its token may carry a line height, see below) and a shadow to a reader. Tailwind 3
+names that still compile to something else are not caught: `shadow-sm` is `shadow-xs` in 4, `shadow` is
+`shadow-sm`, `rounded-sm` is `rounded-xs`, `blur-sm` is `blur-xs`, `outline-none` is `outline-hidden`, `ring` is
+`ring-3`. On a project migrated from 3, grep them and read each against the design.
+
+**One shorter class:** `w-4 h-4` is `size-4`, `pt-2 pb-2` is `py-2`, `pt-2 pb-2 px-2` is `p-2`, `top-0 bottom-0` is
+`inset-y-0`, `border-t border-b` is `border-y` (same variants, same value). Reported, not fixed: swap them by hand.
+
+The greps below find what the script doesn't judge:
 
 ```sh
 grep -rnoE '\b[a-z:-]*(text|bg|border|ring|w|h|p[xytrbl]?|m[xytrbl]?|gap|rounded|leading|tracking)-\[[0-9.]+(px|rem|em)\]' src   # arbitrary sizes
@@ -102,9 +149,11 @@ Kept, not drift:
 
 ## F. A list that repeats an `@utility`
 
-`grep -n '^@utility' <entry.css>`, then look for their bodies spelled out in markup (a field's `rounded border
-border-gray-300 bg-white focus:…` when `@utility field` exists). A list repeated in 3+ places with no utility
-becomes one, with a comment.
+`scripts/design-system.mjs` reports a list whose classes give every property of a custom `@utility` the same value
+(`rounded border bg-white` when `@utility field` holds them): replace them with the utility, keeping the classes
+that add something. By hand: a list that repeats most of a utility but changes one value (a deliberate variant, or
+a reason to give the utility a modifier), and a list repeated in 3+ places with no utility, which becomes one, with a
+comment.
 
 ## G. State written as template conditionals
 

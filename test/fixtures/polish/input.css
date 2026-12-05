@@ -1,0 +1,7 @@
+@import "tailwindcss";
+@source "./";
+@source not "./stale.html";
+nav { display: flex; }
+@layer base {
+  input:where([type='text']) { border-width: 1px; }
+}
