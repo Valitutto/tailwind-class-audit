@@ -9,12 +9,11 @@
 // With the project's own `@tailwindcss/node` (any Tailwind 4 setup installs it) and its entry CSS, Tailwind itself says
 // which classes exist; without them, only the compiled CSS is read.
 // Usage: node dead-classes.mjs [--css <compiled.css>] [--input <entry.css>] [--prefix <p|none>] [--include a,b]
-//                              [--exclude a,b] [--root <dir>] [--changed <base>] [--json]
-import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { finish, isMain, loadConfig, reporter, resolveFromProject } from "./config.mjs";
+//                              [--exclude a,b] [--root <dir>] [--changed <base>] [--json] [--format github]
+import { finish, isMain, loadConfig, reporter } from "./config.mjs";
 import {
-  loadIndex, classLists, sourceFiles, readSource, cssClassNames, cssOf, splitVariants, stylesheets, tagStyles,
+  loadIndex, classLists, allSources, readSource, cssClassNames, cssOf, splitVariants, stylesheets, tagStyles,
+  tailwindDesignSystem,
 } from "./css-index.mjs";
 
 // Without a prefix only what looks like Tailwind is judged: a variant, an arbitrary value, or a utility root
@@ -30,7 +29,8 @@ const looksTailwind = (t) => t.includes(":") || t.includes("[") || ROOTS.test(t)
 // `*-opacity-*`, which Tailwind 4 removed for the colour's `/50` modifier
 const OPACITY = /^(bg|text|border|divide|ring|placeholder)-opacity-(\d+)$/;
 
-// Classes that need another class on the same element: [the property they set, what they need, the verdict]
+// Classes that need another class on the same element: [the property they set, what they need, the verdict, and the
+// value that triggers the rule when only some do]
 const NEEDS = [
   [
     new RegExp(
@@ -49,6 +49,24 @@ const NEEDS = [
     /^--tw-ring-offset-(width|color)$/,
     (has) => has(/^--tw-(ring|inset-ring|shadow|inset-shadow)(-shadow)?$/),
     "no effect: no ring or shadow",
+  ],
+  [
+    /^(top|right|bottom|left)$/,
+    (has) => has("position", /relative|absolute|fixed|sticky/),
+    "no effect: the element isn't positioned (relative, absolute, fixed, sticky)",
+  ],
+  [
+    /^position$/,
+    (has) => has(/^(top|right|bottom|left)$/),
+    "no effect: sticky with no top-*, bottom-*, left-* or right-* to stick at",
+    /^sticky$/,
+  ],
+  [
+    /^text-overflow$/,
+    (has) =>
+      has("overflow-x", /hidden|clip|auto|scroll/) && (has("white-space", /nowrap|^pre$/) || has("-webkit-line-clamp")),
+    "no effect: needs overflow-hidden and whitespace-nowrap (or truncate, line-clamp-*)",
+    /ellipsis/,
   ],
 ];
 
@@ -82,21 +100,6 @@ function speller(words) {
   };
 }
 
-// Tailwind's own design system, from the project's install: it knows every class, not only the ones the build saw
-async function designSystem(cfg) {
-  const entry = cfg.input ?? stylesheets(cfg).find((f) => /@import\s+["']tailwindcss["']/.test(readSource(f)));
-  const file = entry && resolveFromProject(cfg, "@tailwindcss/node");
-  if (!file) return null;
-  try {
-    const node = await import(pathToFileURL(file).href);
-    const load = node.__unstable__loadDesignSystem ?? node.default?.__unstable__loadDesignSystem;
-    return await load(readSource(entry), { base: path.dirname(entry) });
-  } catch (e) {
-    if (cfg.input) console.error(`--input ${path.relative(cfg.root, entry)}: ${e.message.split("\n")[0]}`);
-    return null;
-  }
-}
-
 export async function check(cfg) {
   const classes = loadIndex(cfg);
   const { prefix } = cfg;
@@ -106,19 +109,15 @@ export async function check(cfg) {
 
   // Classes the project's other stylesheets define (its own components, a library's), and inline <style> blocks
   const ownClasses = cssClassNames(
-    [...new Set([...sourceFiles(cfg, { withSkipped: true }), ...stylesheets(cfg)])]
+    [...new Set([...allSources(cfg), ...stylesheets(cfg)])]
       .map((file) => cssOf(file, readSource(file)))
       // Another Tailwind build (a committed assets/tailwind.css) defines every class it ever saw: it would hide them all
       .filter((css) => !/^(?:﻿|\s|@charset[^;]*;)*\/\*! tailwindcss/.test(css))
       .join("\n"),
   );
 
-  const ds = await designSystem(cfg);
-  const validity = new Map();
-  const valid = (t) => {
-    if (!validity.has(t)) validity.set(t, Boolean(ds?.candidatesToCss([t])[0]));
-    return validity.get(t);
-  };
+  const ds = await tailwindDesignSystem(cfg);
+  const valid = (t) => ds?.valid(t);
 
   // The known utilities and variants, to name the one a typo meant
   const utilities = new Set([...classes.keys()].map((t) => splitVariants(t).bare));
@@ -198,24 +197,29 @@ export async function check(cfg) {
   const triggers = new Map();
   const triggered = (c) => {
     if (!triggers.has(c)) {
-      // Only the rules that style the class alone (`| &`, in any media query): not `[data-x].hidden`, nor
-      // `.group:hover .rte a` or `divide-*` styling other elements
-      const props = [...classes.get(c)].filter(([ctx]) => ctx.endsWith("| &")).flatMap(([, p]) => [...p.keys()]);
-      triggers.set(c, NEEDS.filter(([re]) => props.some((p) => re.test(p))));
+      // Only the rules that style the class alone (`| &`, in any media query): not `[data-open].hidden`, nor
+      // `.group:hover .rich-text a` or `divide-*` styling other elements
+      const props = [...classes.get(c)].filter(([ctx]) => ctx.endsWith("| &")).flatMap(([, p]) => [...p]);
+      triggers.set(
+        c,
+        NEEDS.filter(([re, , , value = /./]) => props.some(([p, d]) => re.test(p) && value.test(d.value))),
+      );
     }
     return triggers.get(c);
   };
   const tags = tagStyles(cfg);
-  for (const { file, lists: variants, kind, lineOf, tag, styled, dynamic } of lists) {
+  for (const { file, lists: variants, kind, lineOf, tag, styled, popover, dynamic } of lists) {
     // Only a whole element's list, every class of it known: a stylesheet class, an inline style or an expression may
     // give what seems missing
     if (kind !== "markup" || dynamic || styled) continue;
     for (const list of variants) {
       if (!list.every((c) => classes.has(c)) || !list.some((c) => triggered(c).length)) continue;
-      // What the classes set, plus what the base layer gives the tag (`hr` has a top border)
+      // What the classes set, plus what the base layer gives the tag (`hr` has a top border), plus the browser's own
+      // position for a <dialog> or a popover
       const decls = [
         ...list.flatMap((c) => [...classes.get(c).values()].flatMap((props) => [...props])),
         ...(tags.get(tag) ?? []),
+        ...(tag === "dialog" || popover ? [["position", { value: "fixed" }]] : []),
       ];
       const has = (prop, value = /./) =>
         decls.some(([p, d]) => (typeof prop === "string" ? p === prop : prop.test(p)) && value.test(d.value));

@@ -2,16 +2,19 @@
 //   --root <dir>            project root (default: current directory)
 //   --css <file>            the compiled Tailwind 4 CSS (required unless one of the usual paths exists)
 //   --prefix <p|none|auto>  Tailwind prefix (`tw` for `tw:flex`); default `auto`: detected from the compiled CSS
-//   --include <a,b>         source folders to scan (default: the usual ones that exist)
+//   --include <a,b>         source folders or files to scan (default: the usual folders that exist)
 //                           every .css file under the root is read anyway for the class names it defines
-//   --exclude <a,b>         paths to leave out, matched as substrings of the path from the root (`campaign`, `legacy/`)
+//   --exclude <a,b>         paths to leave out, matched as substrings of the path from the root (`legacy/`, `generated`)
 //   --changed <base>        report only files changed since <base>: committed, staged, unstaged or new
 //   --input <file>          the entry CSS (`@import "tailwindcss"`); default: the stylesheet under the root that imports
 //                           it. With the project's @tailwindcss/node, dead-classes.mjs asks Tailwind itself which
 //                           classes exist
 //   --fix                   apply the safe fixes (a repeated class, an arbitrary value a step gives exactly, Tailwind 3
-//                           syntax) to the files, then report as usual
+//                           syntax, one shorter class) to the files, then report as usual; never in a list with a
+//                           template expression or a branch tag
+//   --from-v3               also report Tailwind 3 names Tailwind 4 compiles to something else (`shadow-sm`, `ring`)
 //   --json                  findings as a JSON array instead of lines
+//   --format github         findings as GitHub Actions annotations (`::warning file=…,line=…::…`)
 // Exit code: 0 nothing found, 1 findings, 2 usage error
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -56,6 +59,11 @@ export function detectPrefix(css) {
 
 export function loadConfig(argv = process.argv.slice(2)) {
   const cli = flags(argv);
+  for (const k of ["root", "css", "input"])
+    if (cli[k] === true) {
+      console.error(`--${k} needs a value`);
+      process.exit(2);
+    }
   const root = path.resolve(cli.root ?? process.cwd());
   const file = path.join(root, "tailwind-audit.config.json");
   let saved = {};
@@ -95,18 +103,28 @@ export function loadConfig(argv = process.argv.slice(2)) {
     console.error("--changed needs a base to compare with, e.g. --changed main");
     process.exit(2);
   }
+  // git would read `--output=x` as its own flag and write a file
+  if (typeof opt.changed === "string" && opt.changed.startsWith("-")) {
+    console.error(`--changed ${opt.changed}: a base is a branch, tag or commit, not a flag`);
+    process.exit(2);
+  }
+  if (opt.format !== undefined && opt.format !== "github") {
+    console.error(`--format ${opt.format}: the only format is github`);
+    process.exit(2);
+  }
   let changed = null;
   if (opt.changed) {
     const git = (...args) =>
-      // quotePath off: `caffè.liquid` comes back as itself, not `"caff\303\250.liquid"`
+      // quotePath off: `café.html` comes back as itself, not `"caf\303\251.html"`
       execFileSync("git", ["-c", "core.quotePath=false", ...args], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     try {
+      // git writes `/`; findings use the platform's separator (`\` on Windows)
       changed = new Set(
         [
           git("diff", "--name-only", "--relative", `${opt.changed}...HEAD`),
           git("diff", "--name-only", "--relative", "HEAD"),
           git("ls-files", "--others", "--exclude-standard"),
-        ].flatMap((out) => out.split("\n").filter(Boolean)),
+        ].flatMap((out) => out.split("\n").filter(Boolean).map(path.normalize)),
       );
     } catch (e) {
       console.error(`--changed ${opt.changed}: ${e.stderr?.trim() || e.message}`);
@@ -116,6 +134,7 @@ export function loadConfig(argv = process.argv.slice(2)) {
 
   return {
     root, cssPath, cssText, prefix, include, skip, changed, json: Boolean(opt.json), fix: Boolean(opt.fix),
+    fromV3: Boolean(opt["from-v3"]), github: opt.format === "github",
     input: typeof opt.input === "string" ? path.resolve(root, opt.input) : null,
     excluded: EXCLUDED, extensions: EXTENSIONS,
   };
@@ -135,7 +154,8 @@ export function resolveFromProject(cfg, id) {
 export const isMain = (url) => process.argv[1] && url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
 
 /** Collects a check's findings, one per `file:line key`. A finding with `fix: { at, from, to }` is applied by
- *  `--fix`: the `from` at offset `at` of its file becomes `to`, or goes when `to` is empty */
+ *  `--fix`: the `from` at offset `at` of its file becomes `to`, or goes when `to` is empty. A list of them is applied
+ *  whole or not at all */
 export function reporter(cfg, check, noun) {
   const found = new Map();
   return {
@@ -145,36 +165,71 @@ export function reporter(cfg, check, noun) {
     add(finding, text, key = text) {
       if (cfg.changed && !cfg.changed.has(finding.file)) return;
       // Two elements on one line (a minified template) each keep their fix
-      const id = `${finding.file}:${finding.line} ${key} ${finding.fix?.at ?? ""}`;
+      const id = `${finding.file}:${finding.line} ${key} ${[finding.fix ?? []].flat()[0]?.at ?? ""}`;
       if (!found.has(id)) found.set(id, { finding, text });
     },
   };
 }
 
-/** Applies the fixes of every check at once, prints the findings as lines or `--json` (with their `check` when there
- *  is more than one), and sets the exit code */
+/** Applies the fixes of every check at once, prints the findings as lines, `--json` (with their `check` when there
+ *  is more than one) or `--format github`, and sets the exit code */
 export function finish(cfg, reports) {
   const all = reports.flatMap((r) => [...r.found.values()].map((f) => ({ ...f, check: r.check })));
   const fixed = cfg.fix ? applyFixes(cfg.root, all.map((f) => f.finding)) : 0;
   const tagged = (f) => (reports.length > 1 ? { check: f.check, ...f.finding } : f.finding);
   if (cfg.json) console.log(JSON.stringify(all.map(tagged), null, 2));
-  else for (const { finding, text } of all) console.log(`${finding.file}:${finding.line}  ${text}`);
+  else if (cfg.github) {
+    // GitHub reads `%`, CR and LF in a message as escapes, and `,` and `:` in a property too
+    const message = (s) => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+    const property = (s) => message(s).replace(/,/g, "%2C").replace(/:/g, "%3A");
+    const base = fromRepoRoot(cfg.root);
+    for (const { finding, text, check } of all) {
+      const file = path.join(base, finding.file).split(path.sep).join("/");
+      console.log(`::warning file=${property(file)},line=${finding.line},title=${check}::${message(text)}`);
+    }
+  } else for (const { finding, text } of all) console.log(`${finding.file}:${finding.line}  ${text}`);
   for (const r of reports) console.error(`${r.found.size} ${r.noun} (prefix: ${cfg.prefix || "none"})`);
   if (cfg.fix) console.error(`${fixed} fixed`);
   process.exitCode = all.length ? 1 : 0;
 }
 
+/** The root's path from its repository's root (`packages/web` in a monorepo), where GitHub places a file; empty
+ *  outside a repository */
+function fromRepoRoot(root) {
+  try {
+    const top = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    // git gives the real path: /tmp is /private/tmp on macOS
+    return path.relative(top.trim(), fs.realpathSync(root));
+  } catch {
+    return "";
+  }
+}
+
 function applyFixes(root, findings) {
   let fixed = 0;
   const byFile = new Map(); // Map.groupBy needs Node 21
-  for (const f of findings) if (f.fix && f.fix.at >= 0) byFile.set(f.file, [...(byFile.get(f.file) ?? []), f.fix]);
-  for (const [file, fixes] of byFile) {
+  for (const f of findings) {
+    const edits = f.fix && [f.fix].flat();
+    if (edits?.every((e) => e.at >= 0)) byFile.set(f.file, [...(byFile.get(f.file) ?? []), edits]);
+  }
+  for (const [file, groups] of byFile) {
     const abs = path.join(root, file);
     let src = fs.readFileSync(abs, "utf8");
-    // From the end of the file back, so each edit leaves the earlier offsets where they were; a token an earlier
-    // fix already changed is left alone
-    for (const { at, from, to } of fixes.sort((a, b) => b.at - a.at)) {
-      if (src.slice(at, at + from.length) !== from) continue;
+    // A finding's edits go in whole, unless one of them touches a token an earlier finding already edits (the first
+    // check to fix a token wins)
+    const taken = [];
+    const overlaps = (e) => taken.some((t) => e.at < t.at + t.from.length && t.at < e.at + e.from.length);
+    for (const edits of groups) {
+      if (edits.some((e) => src.slice(e.at, e.at + e.from.length) !== e.from || overlaps(e))) continue;
+      taken.push(...edits);
+      fixed++;
+    }
+    // From the end of the file back, so each edit leaves the earlier offsets where they were
+    for (const { at, from, to } of taken.sort((a, b) => b.at - a.at)) {
       let [start, end] = [at, at + from.length];
       // A repeated class goes with the space before it, or after it at the start of a line
       if (!to) {
@@ -182,9 +237,9 @@ function applyFixes(root, findings) {
         else if (/[ \t]/.test(src[end] ?? "")) end++;
       }
       src = src.slice(0, start) + to + src.slice(end);
-      fixed++;
     }
-    fs.writeFileSync(abs, src);
+    // A file whose edits were all skipped keeps its timestamp (no rebuild for a watcher)
+    if (taken.length) fs.writeFileSync(abs, src);
   }
   return fixed;
 }

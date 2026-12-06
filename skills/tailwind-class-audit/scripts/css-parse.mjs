@@ -3,7 +3,7 @@
 //            | { type: "decl", prop, value, important, parent }
 
 /** Splits on `sep` outside strings, parentheses and brackets */
-export function splitTopLevel(text, sep) {
+function splitTopLevel(text, sep) {
   const out = [];
   let depth = 0;
   let quote = null;
@@ -31,9 +31,8 @@ export function splitTopLevel(text, sep) {
 }
 
 function declaration(text, parent) {
-  const colon = splitTopLevel(text, ":");
-  if (colon.length < 2) return null;
   const i = text.indexOf(":");
+  if (i === -1) return null;
   const prop = text.slice(0, i).trim();
   let value = text.slice(i + 1).trim();
   const important = /!\s*important\s*$/i.test(value);

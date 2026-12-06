@@ -1,0 +1,17 @@
+@import "tailwindcss";
+@source "./";
+
+@theme {
+  --color-brand: #ff5500;
+  --color-retired: #123456;
+  --color-scripted: #abcdef;
+  --color-legacy: #fedcba;
+}
+
+@utility card {
+  border-radius: 0.5rem;
+}
+
+@utility never-used {
+  margin: 3px;
+}

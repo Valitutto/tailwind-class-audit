@@ -1,0 +1,2 @@
+/* a stylesheet outside the Tailwind build */
+.legacy { color: var(--color-legacy); }

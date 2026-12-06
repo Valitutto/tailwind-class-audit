@@ -163,6 +163,9 @@
   }
 }
 @layer utilities {
+  .tw\:relative {
+    position: relative;
+  }
   .tw\:top-\[-10px\] {
     top: -10px;
   }
@@ -189,10 +192,10 @@
     padding: 8px;
   }
 }
-[data-search-target="suggestions"].tw\:hidden {
+[data-open].tw\:hidden {
   transition-duration: 150ms;
 }
-.tw\:group:hover .rte a {
+.tw\:group:hover .rich-text a {
   transition-duration: 150ms;
 }
 @property --tw-border-style {

@@ -1,0 +1,21 @@
+<div class="w-[100%] h-[100vh] max-w-[50%] min-h-[100dvh] w-[33.3%] bg-brand">keywords</div>
+<div class="bg-black/[0.5] text-white/[25%] card">arbitrary modifier</div>
+<div class="bg-left-top break-words bg-gradient-to-r from-white">renamed</div>
+<div class="shadow-sm rounded outline-none ring">v3 names</div>
+<div class="w-4 h-4 rounded-tl-lg rounded-tr-lg">one shorter class, fixed</div>
+<div class="w-4 h-4 w-6">one shorter class, not fixed: w-6 sets width too</div>
+<div class="top-0 left-0">not positioned</div>
+<div class="relative top-0">positioned</div>
+<div class="sticky">sticks nowhere</div>
+<div class="sticky top-0">sticks</div>
+<p class="text-ellipsis">no overflow</p>
+<p class="text-ellipsis overflow-hidden whitespace-nowrap">ellipsis</p>
+<p class="text-ellipsis line-clamp-2">clamped</p>
+<div style="color: var(--color-scripted)">token read by an inline style</div>
+<div class="w-[16px] h-[16px] w-[16px]">overlapping fixes: the per-class ones win</div>
+<div class="basis-[min-content]">no basis-min in Tailwind</div>
+<div class="top-0" :style="{ position: 'absolute' }">position from a bound style</div>
+<div class="!break-words">4.1 name with Tailwind 3 syntax</div>
+<div class="transition ease-[cubic-bezier(0.4,0,0.2,1)] bg-[hsl(0_0%_100%)]">comma lists and hsl</div>
+<dialog class="top-4 inset-x-0">the browser positions a dialog</dialog>
+<div popover class="top-4 right-4">and a popover</div>

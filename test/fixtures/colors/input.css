@@ -1,0 +1,2 @@
+@import "tailwindcss" source(".");
+@theme { --color-tint: oklch(from red l c h); --color-ink: #111111; }

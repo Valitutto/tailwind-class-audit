@@ -1,6 +1,8 @@
 // What each class really declares in the compiled CSS, and the class lists the project writes.
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { resolveFromProject } from "./config.mjs";
 import { parseCss, walk } from "./css-parse.mjs";
 
 const SIDES = ["top", "right", "bottom", "left"];
@@ -35,7 +37,7 @@ for (const [axis, sides] of Object.entries(AXES)) {
   for (const k of ["width", "color", "style"]) SHORTHANDS[`border${axis}-${k}`] = sides.map((s) => `border-${s}-${k}`);
 }
 
-export const expand = (prop) => (SHORTHANDS[prop] ? SHORTHANDS[prop].flatMap(expand) : [prop]);
+const expand = (prop) => (SHORTHANDS[prop] ? SHORTHANDS[prop].flatMap(expand) : [prop]);
 const unescape = (s) => s.replace(/\\(.)/g, "$1");
 const NAME = String.raw`(?:\\.|[\w-]|[^\x00-\x7F])+`;
 
@@ -43,7 +45,7 @@ const NAME = String.raw`(?:\\.|[\w-]|[^\x00-\x7F])+`;
 export const cssClassNames = (text) =>
   new Set([...text.matchAll(new RegExp(String.raw`\.(${NAME})`, "g"))].map((m) => unescape(m[1])));
 
-// <style>, and Liquid's {% style %} / {% stylesheet %} (Shopify sections)
+// <style>, and Liquid's {% style %} / {% stylesheet %}
 const STYLE =
   /<style\b[^>]*>[\s\S]*?<\/style>|\{%-?\s*style(?:sheet)?\s*-?%\}[\s\S]*?\{%-?\s*endstyle(?:sheet)?\s*-?%\}/g;
 // querySelector(".x"), closest(".x"), matches(".x"), $(".x")
@@ -62,12 +64,13 @@ export const readSource = (file) => {
   return sources.get(file);
 };
 
+/** A string matched as itself inside a RegExp */
+export const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** A class token as a whole word of a class list (an attribute, a literal, an `@apply …;`): not the `p-4` inside
  *  `md:p-4` or `p-4.5` */
-export const tokenRe = (token) => {
-  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(String.raw`(?<![^\s"'\x60{}>%])${escaped}(?![^\s"'\x60{}<%;])`, "g");
-};
+const tokenRe = (token) =>
+  new RegExp(String.raw`(?<![^\s"'\x60{}>%])${escapeRe(token)}(?![^\s"'\x60{}<%;])`, "g");
 
 /** `tw:md:-mt-[12px]!` -> variants `tw:md:`, base `-mt-[12px]!`, bare `-mt-[12px]`, bang `!` (Tailwind 4 writes it
  *  last, Tailwind 3 first): cut at the last colon outside brackets */
@@ -104,10 +107,36 @@ function once(build) {
 /** The compiled CSS, parsed */
 export const compiledCss = once((cfg) => parseCss(cfg.cssText));
 
+/** Every source file, --exclude ones too (their stylesheets still define classes) */
+export const allSources = once((cfg) => sourceFiles(cfg, { withSkipped: true }));
+
 /** Every stylesheet under the root, wherever it lives (assets/, styles/…), --exclude ones too */
 export const stylesheets = once((cfg) =>
   sourceFiles({ ...cfg, include: [cfg.root], extensions: [".css"] }, { withSkipped: true }),
 );
+
+/** Tailwind's own design system, from the project's install: it knows every class, not only the ones the build saw.
+ *  `valid(token)` says whether Tailwind generates the class. A promise of null without the project's
+ *  @tailwindcss/node or an entry CSS */
+export const tailwindDesignSystem = once(async (cfg) => {
+  const entry = cfg.input ?? stylesheets(cfg).find((f) => /@import\s+["']tailwindcss["']/.test(readSource(f)));
+  const file = entry && resolveFromProject(cfg, "@tailwindcss/node");
+  if (!file) return null;
+  try {
+    const node = await import(pathToFileURL(file).href);
+    const load = node.__unstable__loadDesignSystem ?? node.default?.__unstable__loadDesignSystem;
+    const ds = await load(readSource(entry), { base: path.dirname(entry) });
+    const validity = new Map();
+    ds.valid = (t) => {
+      if (!validity.has(t)) validity.set(t, Boolean(ds.candidatesToCss([t])[0]));
+      return validity.get(t);
+    };
+    return ds;
+  } catch (e) {
+    if (cfg.input) console.error(`--input ${path.relative(cfg.root, entry)}: ${e.message.split("\n")[0]}`);
+    return null;
+  }
+});
 
 /** A rule's declarations by longhand property; `skip` drops some (Tailwind's plumbing) */
 export function declarations(nodes, skip = () => false) {
@@ -202,24 +231,34 @@ function buildIndex(cfg) {
 }
 
 /** Files to scan; `withSkipped` keeps the --exclude ones (their stylesheets still define classes) */
-export function sourceFiles({ root, include, excluded, extensions, cssPath, skip = [] }, { withSkipped = false } = {}) {
+function sourceFiles({ root, include, excluded, extensions, cssPath, skip = [] }, { withSkipped = false } = {}) {
   const out = new Set();
+  const wanted = (p) => extensions.includes(path.extname(p)) && p !== cssPath;
   const visit = (dir) => {
+    // `dist`, `build`… are output only at the root or beside a package.json: `app/build/` may be a route
+    const holdsOutput = dir === root || fs.existsSync(path.join(dir, "package.json"));
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (e.name.startsWith(".") && e.isDirectory()) continue;
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
-        if (!excluded.has(e.name)) visit(p);
-      } else if (extensions.includes(path.extname(e.name)) && p !== cssPath) out.add(p);
+        const output = excluded.has(e.name) && (holdsOutput || e.name === "node_modules");
+        if (!output) visit(p);
+      } else if (wanted(p) && fs.existsSync(p)) out.add(p); // existsSync: a symlink whose target is gone
     }
   };
-  include.forEach(visit);
-  const skipped = (p) => skip.some((s) => path.relative(root, p).includes(s));
-  return [...out].filter((p) => withSkipped || !skipped(p));
+  // `--include page.html`: a named file is scanned as itself
+  for (const p of include)
+    if (fs.statSync(p).isDirectory()) visit(p);
+    else if (wanted(p)) out.add(p);
+  return [...out].filter((p) => withSkipped || !isSkipped({ root, skip }, p));
 }
 
+/** Whether --exclude leaves a file out; `--exclude legacy/` is written with `/` on every platform */
+export const isSkipped = ({ root, skip = [] }, p) =>
+  skip.some((s) => path.relative(root, p).split(path.sep).join("/").includes(s));
+
 // The line of a position, by binary search over the line starts (a big template has thousands of matches)
-function lineIndex(src) {
+export function lineIndex(src) {
   const starts = [0];
   for (let i = src.indexOf("\n"); i !== -1; i = src.indexOf("\n", i + 1)) starts.push(i + 1);
   return (index) => {
@@ -328,6 +367,8 @@ const literals = (text) =>
 
 // An expression in a class attribute: the classes it adds are unknown
 const EXPRESSION = /\{\{|\$\{|<\?(?:php|=)|<%=/;
+// `className={"a " + b}`: a `+` after the string adds classes the scripts can't see. Sticky: no copy of the file's rest
+const JOINED = /\s*\+/y;
 const SCRIPT = /\.(m?[jt]sx?|vue|svelte|astro|mdx|heex|ex)$/;
 // cn() (shadcn), clsx, classnames, cva and tv (variants), tailwind-merge
 const CLASS_CALL = /\b(?:cn|clsx|cx|classnames|classNames|cva|tv|twMerge|twJoin)\s*\(/g;
@@ -335,9 +376,11 @@ const CLASS_CALL = /\b(?:cn|clsx|cx|classnames|classNames|cva|tv|twMerge|twJoin)
 const CLASS_EXPRESSION = /\bclass(?:Name|:list)?\s*=\s*\{(?!\s*["'`])/g;
 
 /** @returns {Array<{ file, lists: string[][], kind: "markup" | "expression" | "apply" | "string",
- *  offsetOf(token, nth?): number, lineOf(token, nth?): number, tag?: string, styled?: boolean, dynamic?: boolean }>}
+ *  offsetOf(token, nth?): number, lineOf(token, nth?): number, tag?: string, styled?: boolean, popover?: boolean,
+ *  dynamic?: boolean, branched?: boolean }>}
  *  `offsetOf` and `lineOf` place a token's nth copy in the list (lists span lines); markup lists also give the
- *  element's tag, whether it has a `style` attribute, and whether an expression was dropped */
+ *  element's tag, whether it has a `style` or a `popover` attribute, whether an expression was dropped, and whether
+ *  the value has branch tags (with either, `offsetOf` is always -1: no offset is safe to edit) */
 export const classLists = once(readLists);
 
 function readLists(cfg) {
@@ -363,7 +406,10 @@ function readLists(cfg) {
         const at = offsetOf(token, nth);
         return lineAt(at === -1 ? index : at);
       };
-      out.push({ file: rel, lists, kind, ...extra, offsetOf, lineOf });
+      // An expression or a branch tag may hold copies the list doesn't (`{{ x | default: 'p-2' }}`,
+      // `{% if size == 'p-2' %}`): no offset is safe to edit, so --fix leaves the list alone
+      const offset = extra?.dynamic || extra?.branched ? () => -1 : offsetOf;
+      out.push({ file: rel, lists, kind, ...extra, offsetOf: offset, lineOf });
     };
     const pushLiterals = (text, offset) =>
       literals(text).forEach((l) => l.tokens.length && push(offset + l.index, l.length, [l.tokens], "expression"));
@@ -389,11 +435,21 @@ function readLists(cfg) {
       else if (/^\s*["'`]\s*\+|\+\s*["'`]\s*$/.test(m[2])) continue;
       else {
         const open = src.slice(src.lastIndexOf("<", m.index), m.index);
-        const close = src.indexOf(">", m.index + m[0].length);
-        push(m.index, m[0].length, variants(m[2]), "markup", {
+        const end = m.index + m[0].length;
+        // The element's other attributes
+        const attrs = open + src.slice(end, src.indexOf(">", end));
+        JOINED.lastIndex = end;
+        // data-menu-open-class="…" holds classes a script toggles on together: checked as one list, but not as the
+        // element's whole list (no "no effect")
+        const kind = src[m.index - 1] === "-" ? "expression" : "markup";
+        push(m.index, m[0].length, variants(m[2]), kind, {
           tag: open.match(/^<([\w-]+)/)?.[1]?.toLowerCase(),
-          styled: /\sstyle\s*=/.test(open + src.slice(m.index + m[0].length, close)),
-          dynamic: EXPRESSION.test(m[2]),
+          // style="…", and bound: :style / v-bind:style (Vue, Alpine), style:position (Svelte), style={…} (JSX)
+          styled: /(?:\s|:)style\b/.test(attrs),
+          // the browser's own stylesheet makes a popover `position: fixed`
+          popover: /\spopover\b/.test(attrs),
+          dynamic: EXPRESSION.test(m[2]) || JOINED.test(src),
+          branched: TAGS.test(m[2]),
         });
       }
     }

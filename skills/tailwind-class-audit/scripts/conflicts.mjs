@@ -6,7 +6,7 @@
 // when both classes give the property the same value (one of them is redundant there).
 // Also: a class written twice in one list (`--fix` drops the copy).
 // Usage: node conflicts.mjs [--css <compiled.css>] [--prefix <p|none>] [--include a,b] [--exclude a,b] [--root <dir>]
-//                           [--changed <base>] [--json]
+//                           [--changed <base>] [--fix] [--json] [--format github]
 import { finish, isMain, loadConfig, reporter } from "./config.mjs";
 import { BASE, loadIndex, classLists } from "./css-index.mjs";
 
@@ -21,15 +21,14 @@ export function check(cfg) {
   for (const { file, lists, kind, lineOf, offsetOf } of classLists(cfg)) {
     if (kind === "string") continue; // a JS string is one toggle, not an element's whole list
     for (const list of lists) {
-      const seen = new Set();
+      const seen = new Map(); // class -> copies so far, so each extra copy gets its own fix
       for (const t of list) {
-        if (!seen.has(t)) {
-          seen.add(t);
-          continue;
-        }
+        const nth = seen.get(t) ?? 0;
+        seen.set(t, nth + 1);
+        if (!nth) continue;
         // With template branches the copy may sit in another branch: report it, leave the edit to a reader
-        const fix = lists.length === 1 ? { at: offsetOf(t, 1), from: t, to: "" } : undefined;
-        report.add({ file, line: lineOf(t, 1), classes: [t, t], repeated: true, fix }, `${t}  repeated`, `repeated ${t}`);
+        const fix = lists.length === 1 ? { at: offsetOf(t, nth), from: t, to: "" } : undefined;
+        report.add({ file, line: lineOf(t, nth), classes: [t, t], repeated: true, fix }, `${t}  repeated`, `repeated ${t}`);
       }
       const names = [...new Set(list.filter((c) => classes.has(c)))];
       for (let i = 0; i < names.length; i++)

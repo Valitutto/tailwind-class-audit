@@ -28,7 +28,9 @@ A class Tailwind doesn't know generates nothing, silently.
   `grid-cols-*` with nothing making it a flex or grid container; `duration-*`, `ease-*`, `delay-*` with no
   `transition*`; a border colour with no border width (the base layer counts: preflight gives `hr` one,
   `@tailwindcss/forms` the inputs); `ring-*` colour with no ring width; `ring-offset-*` with no ring or shadow; a
-  shadow colour with no shadow. Judged only on markup whose every class Tailwind generates, with no expression and no
+  shadow colour with no shadow; `top-*`, `left-*`, `inset-*` on an element with no `relative`, `absolute`, `fixed` or
+  `sticky`; `sticky` with no offset to stick at; `text-ellipsis` with no `overflow-hidden` and `whitespace-nowrap`
+  (`truncate` and `line-clamp-*` give them). Judged only on markup whose every class Tailwind generates, with no expression and no
   `style` attribute; a display or width coming from a parent's `divide-*` or a framework's JS is still possible. Fix:
   delete it, or add what it needs if the page shows it should apply (a bug fix: the page changes).
 - **Unused group name:** `group/card` that no `group-*/card:` variant reads, in markup or `@apply`. Fix: delete the
@@ -99,17 +101,30 @@ comment). Colours are compared in OKLab: a hex value finds an `oklch()` token, `
 Also reported, all fixed by `--fix`:
 - an arbitrary value Tailwind 4 writes bare: `z-[50]` is `z-50`, `duration-[250ms]` is `duration-250`,
   `opacity-[0.5]` is `opacity-50`, `grid-cols-[repeat(3,minmax(0,1fr))]` is `grid-cols-3`, `border-[2px]` is
-  `border-2`, `bg-[var(--brand)]` is `bg-(--brand)`;
+  `border-2`, `bg-[var(--brand)]` is `bg-(--brand)`, `bg-black/[0.5]` is `bg-black/50`;
+- a size Tailwind names: `w-[100%]` is `w-full`, `w-[50%]` is `w-1/2`, `h-[100vh]` is `h-screen`, `min-h-[100dvh]` is
+  `min-h-dvh`, `w-[fit-content]` is `w-fit` (checked against the project's Tailwind);
 - Tailwind 3 syntax: `!p-2` is `p-2!`, `flex-shrink-0` is `shrink-0`, `flex-grow` is `grow`, `overflow-ellipsis` is
-  `text-ellipsis`, `decoration-slice` is `box-decoration-slice`.
+  `text-ellipsis`, `decoration-slice` is `box-decoration-slice`, `bg-gradient-to-r` is `bg-linear-to-r`;
+- names Tailwind 4.1 renamed, when the project's Tailwind has the new one: `bg-left-top` is `bg-top-left`,
+  `object-left-top` is `object-top-left`, `break-words` is `wrap-break-word`.
 
-`--fix` leaves a `text-*` size (its token may carry a line height, see below) and a shadow to a reader. Tailwind 3
-names that still compile to something else are not caught: `shadow-sm` is `shadow-xs` in 4, `shadow` is
-`shadow-sm`, `rounded-sm` is `rounded-xs`, `blur-sm` is `blur-xs`, `outline-none` is `outline-hidden`, `ring` is
-`ring-3`. On a project migrated from 3, grep them and read each against the design.
+`--fix` leaves a `text-*` size (its token may carry a line height, see below), a shadow, and any class in a list with a
+template expression (`{{ … }}`, `${…}`) or a branch tag (`{% if %}`) to a reader. Tailwind 3
+names that still compile to something else are reported only with `--from-v3`, with the class that keeps v3's look:
+`shadow-sm` is `shadow-xs` in 4, `shadow` is `shadow-sm`, `rounded-sm` is `rounded-xs`, `blur-sm` is `blur-xs`,
+`outline-none` is `outline-hidden`, `ring` is `ring-3`. Not fixed: read each against the design (the page may have
+been tuned to the new size already).
 
 **One shorter class:** `w-4 h-4` is `size-4`, `pt-2 pb-2` is `py-2`, `pt-2 pb-2 px-2` is `p-2`, `top-0 bottom-0` is
-`inset-y-0`, `border-t border-b` is `border-y` (same variants, same value). Reported, not fixed: swap them by hand.
+`inset-y-0`, `border-t border-b` is `border-y`, `rounded-tl-lg rounded-tr-lg` is `rounded-t-lg` (same variants, same
+value). With the project's Tailwind it is reported only when Tailwind has the class (`w-md h-md` has no `size-md`),
+and `--fix` swaps it when no other class on the element sets the same property (`w-4 h-4 w-6` is left alone).
+
+**Never used:** a custom `@utility` no markup, `@apply` or build uses, and a `@theme` token no class and no `var()`
+reads (Tailwind writes a theme variable only when something reads it). Delete it, or keep it with a comment when a
+future page needs it. Not judged: `@theme inline` tokens, breakpoints and containers (read as values, not variables),
+a token built from a string at runtime.
 
 The greps below find what the script doesn't judge:
 

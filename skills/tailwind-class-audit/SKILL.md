@@ -45,14 +45,16 @@ node <skill>/scripts/audit.mjs --css /tmp/tw-audit.css   # the three checks belo
 
 Each check also runs on its own: `dead-classes.mjs` (classes that do nothing: unknown, typos, stale build, no
 effect), `conflicts.mjs` (same property, same condition, one element; a class written twice), `design-system.mjs`
-(arbitrary values, Tailwind 3 syntax, classes one shorter class gives, lists that repeat an `@utility`).
+(arbitrary values, Tailwind 3 syntax, classes one shorter class gives, lists that repeat an `@utility`, a custom
+`@utility` or `@theme` token nothing uses).
 
 Flags (or a `tailwind-audit.config.json` in the project root with the same keys): `--css`, `--prefix <p|none>`
-(detected from the CSS by default), `--include src,app` (default: the usual source folders that exist), `--exclude
-campaign,legacy/` (substrings of the path), `--root`, `--changed <base>` (only files changed since the base: use it
+(detected from the CSS by default), `--include src,app` (folders or files; default: the usual source folders that
+exist), `--exclude legacy/,generated` (substrings of the path), `--root`, `--changed <base>` (only files changed since the base: use it
 when the scope is the diff), `--input <entry.css>` (found by default: with the project's `@tailwindcss/node`,
 Tailwind itself says which classes exist), `--fix` (applies the safe fixes: a repeated class, an arbitrary value a
-step gives exactly, Tailwind 3 syntax; review the diff), `--json`. `--include` must cover every folder that holds
+step gives exactly, Tailwind 3 syntax, one shorter class; not in a list with a template expression or a branch tag; review the diff), `--from-v3` (a project migrated from
+Tailwind 3: also the names that compile to something else in 4), `--json`, `--format github` (annotations for CI). `--include` must cover every folder that holds
 templates; every `.css` file under the root counts as defining classes wherever it lives. Keep only the output lines
 inside the scope. Exit code 1 means findings, not a crash; 2 is a usage error.
 

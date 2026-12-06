@@ -32,6 +32,14 @@ const spawn = (script, fixture, ...extra) => {
 };
 const exec = (...args) => spawn(...args).stdout;
 
+// A fixture copied to a temporary folder for --fix, with the repo's node_modules so Tailwind's design system loads
+const copyFixture = (name) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-audit-"));
+  fs.cpSync(path.join(here, "fixtures", name), dir, { recursive: true });
+  fs.symlinkSync(path.join(here, "../node_modules"), path.join(dir, "node_modules"), "dir");
+  return dir;
+};
+
 const run = (...args) =>
   exec(...args)
     .trim()
@@ -179,11 +187,17 @@ test("design system: values a token or spacing step covers, off-system values, a
     "index.html:2  text-[length:var(--text-caption)]  use text-(length:--text-caption)",
     "index.html:3  rounded border bg-white  repeat @utility field",
     "index.html:5  rounded-full px-2  repeat @utility chip",
+    "input.css:10  @utility field  never used",
+    "input.css:6  --color-brand  theme token never used",
+    "input.css:7  --radius-card  theme token never used",
   ]);
 });
 
 test("design system, prefixed: an unused @utility is read from its source, with prefixed @apply names", () => {
-  assert.deepEqual(run("design-system.mjs", "prefixed"), ["index.html:9  tw:rounded tw:border tw:bg-white"]);
+  assert.deepEqual(run("design-system.mjs", "prefixed"), [
+    "index.html:9  tw:rounded tw:border tw:bg-white",
+    "input.css:4  @utility field",
+  ]);
 });
 
 test("--json and the exit code: 1 with findings, 0 without", () => {
@@ -198,9 +212,13 @@ test("--json and the exit code: 1 with findings, 0 without", () => {
   assert.equal(spawn("dead-classes.mjs", "variants").status, 0);
 });
 
-test("a flag with no value: --include keeps the default, --changed is a usage error", () => {
+test("a flag with no value: --include keeps the default, --changed and --css are usage errors", () => {
   assert.equal(spawn("conflicts.mjs", "plain", "--include").status, 1);
   assert.throws(() => spawn("conflicts.mjs", "plain", "--changed"), /needs a base/);
+  // a base that looks like a flag would reach git as one (`--output=x` writes a file)
+  assert.throws(() => spawn("conflicts.mjs", "plain", "--changed=--output=x"), /not a flag/);
+  // a usage error (exit 2), not a crash that reads as findings (exit 1)
+  assert.throws(() => spawn("conflicts.mjs", "plain", "--css"), /--css needs a value/);
 });
 
 test("--changed reports only files changed since the base", () => {
@@ -271,8 +289,7 @@ test("audit.mjs: the three checks in one run, --json tags each finding, --fix ap
   assert.deepEqual([...new Set(all.map((f) => f.check))], ["dead-classes", "conflicts", "design-system"]);
   assert.equal(all.length, 12 + 6 + 11);
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-audit-"));
-  fs.cpSync(path.join(here, "fixtures/polish"), dir, { recursive: true });
+  const dir = copyFixture("polish");
   try {
     const r = spawn("audit.mjs", dir, "--fix");
     assert.equal(r.status, 1);
@@ -280,8 +297,8 @@ test("audit.mjs: the three checks in one run, --json tags each finding, --fix ap
     assert.equal(lines[0], '<div class="p-4 flex">repeated</div>');
     assert.match(lines[2], /class="bg-\[#3b82f6\] z-50 opacity-50 grid-cols-3"/);
     assert.match(lines[3], /class="bg-\(--brand\) mt-2! shrink-0"/);
-    // reported, not fixed: one shorter class, a nearest value
-    assert.match(lines[4], /class="w-4 h-4 pt-2 pb-2 px-2 md:mt-1 md:mb-1"/);
+    // one shorter class, Tailwind confirming it; a nearest value is reported, not fixed
+    assert.match(lines[4], /class="size-4 p-2 md:my-1"/);
     assert.equal(lines[13], '  text-[15px]">multi-line</div>');
     // the element's text keeps the class names it shows; a value a bare class would round is left alone
     assert.equal(lines[15], '<p class="opacity-[0.333] mt-2">mt-2 opacity-[0.333]</p>');
@@ -300,13 +317,186 @@ test("regressions: class alone for no-effect, JS-built HTML, end tags in branche
     "index.html:3  tw:p-[8px]  use tw:p-2 (--spacing: 0.25rem)",
     "index.html:3  tw:p-[8px]  use tw:p-2 (--spacing: 0.25rem)",
   ]);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-audit-"));
-  fs.cpSync(path.join(here, "fixtures/regressions"), dir, { recursive: true });
+  const dir = copyFixture("regressions");
   try {
     spawn("audit.mjs", dir, "--fix");
     const lines = fs.readFileSync(path.join(dir, "index.html"), "utf8").split("\n");
-    assert.equal(lines[1], '<div class="tw:-m-1 tw:-top-2.5"></div>');
+    assert.equal(lines[1], '<div class="tw:relative tw:-m-1 tw:-top-2.5"></div>');
     assert.equal(lines[2], '<div class="tw:p-2"><span class="tw:p-2"></span></div>');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edges: see-through colours, a class written three times, a JSX string joined with +, --fix beside an expression or a branch tag, a negative token", () => {
+  // no "use bg-black" for a half-transparent black; no "no effect" for items-center when `+` adds classes
+  assert.deepEqual(exec("audit.mjs", "edges").trim().split("\n").sort(), [
+    "index.html:1  bg-[#00000080]  no theme token for #00000080",
+    "index.html:1  border-[#000]  use border-black (--color-black: #000)",
+    "index.html:1  text-[rgb(0_0_0/0.5)]  no theme token for rgb(0 0 0/0.5)",
+    "index.html:2  p-2  repeated",
+    "index.html:2  p-2  repeated",
+    "page.liquid:1  p-2  repeated",
+    "page.liquid:2  p-[12px]  use p-3 (--spacing: 0.25rem)",
+    "page.liquid:3  tracking-[-0.025em]  use tracking-tight (--tracking-tight: -0.025em)",
+  ]);
+  const dir = copyFixture("edges");
+  try {
+    const liquid = fs.readFileSync(path.join(dir, "page.liquid"), "utf8");
+    spawn("audit.mjs", dir, "--fix");
+    assert.equal(fs.readFileSync(path.join(dir, "index.html"), "utf8").split("\n")[1], '<div class="p-2">three copies</div>');
+    // the copy inside the Liquid default, or inside a branch tag's condition, is no class to edit: those lines stay
+    // as written; the negative value becomes its token
+    const fixed = fs.readFileSync(path.join(dir, "page.liquid"), "utf8").split("\n");
+    assert.deepEqual(fixed.slice(0, 2), liquid.split("\n").slice(0, 2));
+    assert.equal(fixed[2], '<p class="tracking-tight">a negative token</p>');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("upgrade: keywords, arbitrary modifiers, 4.1 names, --from-v3, rounded corners, unused definitions", () => {
+  const out = exec("design-system.mjs", "upgrade", "--from-v3").trim().split("\n");
+  assert.deepEqual(out.sort(), [
+    "index.html:1  h-[100vh]  use h-screen",
+    "index.html:1  max-w-[50%]  use max-w-1/2",
+    "index.html:1  min-h-[100dvh]  use min-h-dvh",
+    "index.html:1  w-[100%]  use w-full",
+    "index.html:1  w-[33.3%]  no theme token for 33.3%",
+    "index.html:2  bg-black/[0.5]  arbitrary modifier: use bg-black/50",
+    "index.html:2  text-white/[25%]  arbitrary modifier: use text-white/25",
+    "index.html:3  bg-gradient-to-r  Tailwind 3 syntax: use bg-linear-to-r",
+    "index.html:3  bg-left-top  renamed in Tailwind 4.1: use bg-top-left",
+    "index.html:3  break-words  renamed in Tailwind 4.1: use wrap-break-word",
+    "index.html:4  outline-none  Tailwind 3 name, other CSS in 4: v3's look is outline-hidden",
+    "index.html:4  ring  Tailwind 3 name, other CSS in 4: v3's look is ring-3",
+    "index.html:4  rounded  Tailwind 3 name, other CSS in 4: v3's look is rounded-sm",
+    "index.html:4  shadow-sm  Tailwind 3 name, other CSS in 4: v3's look is shadow-xs",
+    "index.html:5  rounded-tl-lg rounded-tr-lg  use rounded-t-lg",
+    "index.html:5  w-4 h-4  use size-4",
+    "index.html:6  w-4 h-4  use size-4",
+    "index.html:15  h-[16px]  use h-4 (--spacing: 0.25rem)",
+    "index.html:15  w-[16px] h-[16px]  use size-[16px]",
+    "index.html:15  w-[16px]  use w-4 (--spacing: 0.25rem)",
+    "index.html:18  !break-words  renamed in Tailwind 4.1: use wrap-break-word!",
+    "index.html:19  bg-[hsl(0_0%_100%)]  use bg-white (--color-white: #fff, ΔE 0.0)",
+    "index.html:19  ease-[cubic-bezier(0.4,0,0.2,1)]  use ease-in-out (--ease-in-out: cubic-bezier(0.4, 0, 0.2, 1))",
+    "input.css:15  @utility never-used  never used",
+    "input.css:6  --color-retired  theme token never used",
+  ].sort());
+  // without --from-v3, the v3 names are Tailwind 4 classes like any other
+  assert.doesNotMatch(exec("design-system.mjs", "upgrade"), /v3's look/);
+  // an excluded stylesheet's tokens and utilities are never reported unused
+  assert.doesNotMatch(exec("design-system.mjs", "upgrade", "--exclude", "input.css"), /never used/);
+});
+
+test("without Tailwind's design system: an unconfirmed keyword is suggested, not fixed; a 4.1 name keeps its Tailwind 3 syntax finding", () => {
+  // a copy with no node_modules: only the compiled CSS is read
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-audit-"));
+  fs.cpSync(path.join(here, "fixtures/upgrade"), dir, { recursive: true });
+  try {
+    const out = exec("design-system.mjs", dir);
+    assert.doesNotMatch(out, /wrap-break-word/);
+    assert.match(out, /^index\.html:1 {2}max-w-\[50%\] {2}use max-w-1\/2$/m);
+    assert.match(out, /^index\.html:18 {2}!break-words {2}Tailwind 3 syntax: use break-words!$/m);
+    spawn("design-system.mjs", dir, "--fix");
+    const first = fs.readFileSync(path.join(dir, "index.html"), "utf8").split("\n")[0];
+    assert.match(first, /max-w-\[50%\]/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a colour token that reads as NaN (relative colour syntax) is never the nearest", () => {
+  // a copy with no node_modules, so Tailwind's default colours don't come first and hide it
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-audit-"));
+  fs.cpSync(path.join(here, "fixtures/colors"), dir, { recursive: true });
+  try {
+    assert.match(exec("design-system.mjs", dir), /^index\.html:1 {2}bg-\[#121212\] {2}use bg-ink \(--color-ink: #111111, ΔE 0\.5\)$/m);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dist, build… are skipped at the root or beside a package.json only: app/build/ is a route", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-audit-"));
+  fs.copyFileSync(path.join(here, "fixtures/plain/output.css"), path.join(dir, "output.css"));
+  // no package.json at the root (a static site, PHP): its vendor/ is still skipped
+  for (const sub of ["app/build", "vendor/bundle", "packages/web/dist"]) {
+    fs.mkdirSync(path.join(dir, sub), { recursive: true });
+    fs.writeFileSync(path.join(dir, sub, "page.html"), '<div class="p-2 px-4"></div>');
+  }
+  fs.writeFileSync(path.join(dir, "packages/web/package.json"), "{}");
+  try {
+    assert.deepEqual(run("conflicts.mjs", dir), [`${path.join("app", "build", "page.html")}:1  p-2 × px-4`]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--include a file, a dangling symlink, data-*-class toggles", () => {
+  const dir = copyFixture("edges");
+  const sub = path.join(dir, "sub");
+  fs.mkdirSync(sub);
+  // a toggle is checked as one list, never as the element's whole list (no "no effect")
+  fs.writeFileSync(
+    path.join(sub, "menu.html"),
+    '<div class="flex" data-menu-open-class="items-center itmes-start p-[12px]"></div>\n',
+  );
+  fs.symlinkSync(path.join(sub, "gone.html"), path.join(sub, "dangling.html"));
+  const page = path.join("sub", "menu.html");
+  try {
+    assert.deepEqual(run("dead-classes.mjs", dir, "--include", "sub"), [`${page}:1  itmes-start`]);
+    assert.deepEqual(run("dead-classes.mjs", dir, "--include", page), [`${page}:1  itmes-start`]);
+    assert.deepEqual(run("design-system.mjs", dir, "--include", page), [`${page}:1  p-[12px]`]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("no effect: offsets with no position, sticky with no offset, ellipsis with no overflow", () => {
+  assert.deepEqual(run("dead-classes.mjs", "upgrade"), [
+    "index.html:11  text-ellipsis",
+    "index.html:7  left-0",
+    "index.html:7  top-0",
+    "index.html:9  sticky",
+  ]);
+});
+
+test("--fix: keywords, modifiers, renames, one shorter class unless another class shares a property", () => {
+  const dir = copyFixture("upgrade");
+  try {
+    spawn("audit.mjs", dir, "--fix", "--from-v3");
+    const lines = fs.readFileSync(path.join(dir, "index.html"), "utf8").split("\n");
+    assert.match(lines[0], /class="w-full h-screen max-w-1\/2 min-h-dvh w-\[33.3%\] bg-brand"/);
+    assert.match(lines[1], /class="bg-black\/50 text-white\/25 card"/);
+    assert.match(lines[2], /class="bg-top-left wrap-break-word bg-linear-to-r from-white"/);
+    assert.match(lines[3], /class="shadow-sm rounded outline-none ring"/);
+    assert.match(lines[4], /class="size-4 rounded-t-lg"/);
+    assert.match(lines[5], /class="w-4 h-4 w-6"/);
+    // the per-class fixes and the repeated copy win over the pair they overlap
+    assert.match(lines[14], /class="w-4 h-4"/);
+    assert.match(lines[15], /class="basis-\[min-content\]"/);
+    assert.match(lines[17], /class="wrap-break-word!"/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--format github prints annotations; another format is a usage error", () => {
+  const out = exec("dead-classes.mjs", "upgrade", "--format", "github");
+  // the fixture sits in this repository: its path starts from the repository's root
+  assert.match(out, /^::warning file=test\/fixtures\/upgrade\/index\.html,line=9,title=dead-classes::sticky/m);
+  assert.throws(() => spawn("dead-classes.mjs", "upgrade", "--format", "sarif"), /only format is github/);
+});
+
+test("--format github: a --root in a subfolder of the repository gives paths from the repository's root", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-audit-"));
+  fs.cpSync(path.join(here, "fixtures/upgrade"), path.join(dir, "web"), { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  try {
+    const out = exec("dead-classes.mjs", path.join(dir, "web"), "--format", "github");
+    assert.match(out, /^::warning file=web\/index\.html,line=9,/m);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -5,17 +5,25 @@
 //   the nearest token is named (colours compared in OKLab, so a hex value finds an `oklch()` token);
 // - an arbitrary value Tailwind 4 writes bare (`z-[50]` is `z-50`, `bg-[var(--brand)]` is `bg-(--brand)`), and other
 //   Tailwind 3 syntax (`!p-2` is `p-2!`, `flex-shrink-0` is `shrink-0`);
+// - a keyword Tailwind has a class for (`w-[100%]` is `w-full`, `w-[50%]` is `w-1/2`, `h-[100vh]` is `h-screen`), an
+//   arbitrary opacity modifier (`bg-black/[0.5]` is `bg-black/50`), a name Tailwind 4.1 renamed (`bg-left-top`);
 // - classes one shorter class gives (`w-4 h-4` is `size-4`, `pt-2 pb-2` is `py-2`);
-// - a class list that spells out a custom `@utility` (`rounded border bg-white` when `@utility field` holds them).
-// `--fix` swaps the values a step gives exactly, and the Tailwind 3 syntax; not a `text-*` size (its token may carry a
-// line height) nor a shadow.
+// - a class list that spells out a custom `@utility` (`rounded border bg-white` when `@utility field` holds them);
+// - a custom `@utility` or `@theme` token of the project's stylesheets that nothing uses;
+// - with --from-v3, a Tailwind 3 name that Tailwind 4 compiles to something else (`shadow-sm`, `rounded`, `ring`).
+// `--fix` swaps the values a step gives exactly, the Tailwind 3 syntax, and one shorter class when Tailwind confirms it
+// and no other class on the element sets the same property; not a `text-*` size (its token may carry a line height)
+// nor a shadow.
 // Theme tokens come from the `@theme` blocks of every stylesheet under the root, Tailwind's default theme when
 // node_modules has it, and the compiled CSS.
-// Usage: node design-system.mjs [--css <compiled.css>] [--prefix <p|none>] [--include a,b] [--exclude a,b]
-//                               [--root <dir>] [--changed <base>] [--json]
+// Usage: node design-system.mjs [--css <compiled.css>] [--input <entry.css>] [--prefix <p|none>] [--include a,b]
+//                               [--exclude a,b] [--root <dir>] [--changed <base>] [--from-v3] [--fix] [--json]
+//                               [--format github]
+import path from "node:path";
 import { finish, isMain, loadConfig, reporter, resolveFromProject } from "./config.mjs";
 import {
-  BASE, loadIndex, classLists, readSource, splitVariants, stylesheets, compiledCss, declarations,
+  BASE, loadIndex, classLists, lineIndex, readSource, allSources, isSkipped, escapeRe, splitVariants, stylesheets,
+  compiledCss, declarations, tailwindDesignSystem,
 } from "./css-index.mjs";
 import { parseCss, walk } from "./css-parse.mjs";
 
@@ -43,7 +51,8 @@ const isColor = (v) => /^(#[0-9a-f]{3,8}|(rgb|hsl|oklch|oklab|lab|lch)a?\(|color
 const isLength = (v) => /^-?(\d*\.)?\d+(px|rem)$|^0$/.test(v);
 const rem = (v) => (v === "0" ? 0 : v.endsWith("rem") ? parseFloat(v) : parseFloat(v) / 16);
 const normalize = (v) => {
-  v = v.trim().toLowerCase().replace(/\s+/g, " ");
+  // `cubic-bezier(0.4,0,0.2,1)` is the theme's `cubic-bezier(0.4, 0, 0.2, 1)`
+  v = v.trim().toLowerCase().replace(/\s+/g, " ").replace(/\s*,\s*/g, ", ");
   const short = v.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/);
   return short ? `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}` : v;
 };
@@ -55,9 +64,13 @@ function oklab(value) {
   const v = normalize(value);
   const fn = v.match(/^([a-z]+)\((.*)\)$/);
   const args = fn ? fn[2].split(/[\s,/]+/).filter(Boolean) : [];
+  // `oklch(from var(--x) l c h)` or a `none` channel has no number to read, like `var(…)`
+  if (args.slice(0, 3).some((s) => Number.isNaN(parseFloat(s)))) return null;
   const num = (s, full = 1) => (s.endsWith("%") ? (parseFloat(s) / 100) * full : parseFloat(s));
   let rgb;
-  const hex = v.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})(?:[0-9a-f]{2})?$/);
+  const hex = v.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})?$/);
+  // A see-through colour is no opaque token: `#00000080` is not `black`
+  if ((hex?.[4] && hex[4] !== "ff") || (args[3] !== undefined && num(args[3]) < 1)) return null;
   if (hex) rgb = hex.slice(1, 4).map((h) => parseInt(h, 16) / 255);
   else if (fn?.[1] === "rgb" || fn?.[1] === "rgba") rgb = args.slice(0, 3).map((s) => num(s, 255) / 255);
   else if (fn?.[1] === "hsl" || fn?.[1] === "hsla") {
@@ -102,41 +115,86 @@ const BARE = [
   ],
   [/^stroke$/, /^(\d+)$/, (r, m) => `${r}-${m[1]}`],
 ];
+// Sizes Tailwind names: [roots, value, the class's value]
+const KEYWORDS = [
+  [
+    /^(w|h|size|min-[wh]|max-[wh]|basis|inset(-[xy])?|top|right|bottom|left|start|end|translate-[xy])$/,
+    /^(\d*\.?\d+)%$/,
+    (m) => fraction(parseFloat(m[1])),
+  ],
+  [/^(w|min-w|max-w)$/, /^100(d|s|l)?vw$/, (m) => (m[1] ? `${m[1]}vw` : "screen")],
+  [/^(h|min-h|max-h)$/, /^100(d|s|l)?vh$/, (m) => (m[1] ? `${m[1]}vh` : "screen")],
+  [/^(w|h|size|min-[wh]|max-[wh])$/, /^(min|max|fit)-content$/, (m) => m[1]],
+  [/^(w|h|size|basis|inset(-[xy])?|top|right|bottom|left|start|end)$/, /^auto$/, () => "auto"],
+];
+// `50%` is `1/2`, `100%` is `full`; null for a percentage no fraction up to twelfths gives (`33.3%`)
+function fraction(pct) {
+  if (pct === 100) return "full";
+  if (pct === 0) return "0";
+  for (let d = 2; d <= 12; d++) {
+    const n = (pct * d) / 100;
+    if (isWhole(n)) return `${Math.round(n)}/${d}`;
+  }
+  return null;
+}
+
+// A whole number, give or take float error
+const isWhole = (n) => Math.abs(n - Math.round(n)) < 1e-9;
 // `0.5` and `50%` are both 50
 const num100 = (v) => (v.endsWith("%") ? parseFloat(v) : parseFloat(v) * 100);
 // A bare class takes whole numbers: `opacity-[0.333]` has none (null: not judged)
-const whole = (root, n) => {
-  const rounded = Math.round(n);
-  return Math.abs(n - rounded) < 1e-9 ? `${root}-${rounded}` : null;
-};
+const whole = (root, n) => (isWhole(n) ? `${root}-${Math.round(n)}` : null);
 
 /** `tw:md:-mt-[12px]!` -> variants `tw:md:`, negative, root `mt`, value `12px`, type hint, important */
 function arbitrary(token) {
   const { variants, bare, bang } = splitVariants(token);
   const m = bare.match(/^(-?)([a-z][a-z-]*?)-\[(?:([a-z-]+):)?([^\]]+)\]$/);
   if (!m) return null;
-  // `m-[-4px]` is `-m-1`: the sign goes before the root, not into the step (`m--1` generates nothing)
+  // `m-[-4px]` is `-m-1`: the sign goes before the root, not into the step (`m--1` generates nothing). Not for
+  // tracking: its theme holds negative tokens (`tracking-[-0.025em]` is `tracking-tight`)
   const value = m[4].replaceAll("_", " ");
-  const flip = !m[1] && /^-[\d.]/.test(value);
+  const flip = !m[1] && m[2] !== "tracking" && /^-[\d.]/.test(value);
   return { variants, neg: flip ? "-" : m[1], root: m[2], hint: m[3], value: flip ? value.slice(1) : value, bang };
 }
 
-// Tailwind 3 names Tailwind 4 still compiles, to the same CSS
+// Old names Tailwind 4 still compiles, to the same look: [name, new name, the release that renamed it]
 const RENAMED = [
-  [/^flex-(grow|shrink)(-\d+)?$/, (m) => `${m[1]}${m[2] ?? ""}`],
-  [/^overflow-ellipsis$/, () => "text-ellipsis"],
-  [/^decoration-(slice|clone)$/, (m) => `box-decoration-${m[1]}`],
+  [/^flex-(grow|shrink)(-\d+)?$/, (m) => `${m[1]}${m[2] ?? ""}`, "3"],
+  [/^overflow-ellipsis$/, () => "text-ellipsis", "3"],
+  [/^decoration-(slice|clone)$/, (m) => `box-decoration-${m[1]}`, "3"],
+  [/^bg-gradient-to-([trbl]{1,2})$/, (m) => `bg-linear-to-${m[1]}`, "3"],
+  // The project may be on 4.0, which lacks the new name: only suggested when its Tailwind confirms it
+  [/^(bg|object)-(left|right)-(top|bottom)$/, (m) => `${m[1]}-${m[3]}-${m[2]}`, "4.1"],
+  [/^break-words$/, () => "wrap-break-word", "4.1"],
 ];
 
-/** Tailwind 3 syntax in a class the build generates: `!p-2` -> `p-2!`, `flex-shrink-0` -> `shrink-0` */
-function tailwind3(token) {
+/** An old name or syntax in a class the build generates: `!p-2` -> `p-2!`, `flex-shrink-0` -> `shrink-0`,
+ *  `bg-black/[0.5]` -> `bg-black/50`; { to, why } or null */
+function outdated(token, ds) {
   const { variants, base, bare, bang } = splitVariants(token);
-  for (const [re, to] of RENAMED) {
+  for (const [re, to, release] of RENAMED) {
     const m = bare.match(re);
-    if (m) return `${variants}${to(m)}${bang}`;
+    if (!m) continue;
+    const cls = `${variants}${to(m)}${bang}`;
+    if (release === "3") return { to: cls, why: "Tailwind 3 syntax" };
+    if (ds?.valid(cls)) return { to: cls, why: `renamed in Tailwind ${release}` };
+    break;
   }
-  return base.startsWith("!") ? `${variants}${bare}!` : null;
+  // `bg-black/[0.5]` is `bg-black/50`; `/[0.333]` has no whole step
+  const modifier = bare.match(/^(.+)\/\[(0?\.\d+|[01]|\d*\.?\d+%)\]$/);
+  const pct = modifier && num100(modifier[2]);
+  if (modifier && isWhole(pct))
+    return { to: `${variants}${modifier[1]}/${Math.round(pct)}${bang}`, why: "arbitrary modifier" };
+  return base.startsWith("!") ? { to: `${variants}${bare}!`, why: "Tailwind 3 syntax" } : null;
 }
+
+// Tailwind 3 names that Tailwind 4 still compiles, to something else: with --from-v3, the class with v3's look
+const V3_LOOK = [
+  [/^(shadow|drop-shadow|blur|backdrop-blur|rounded(?:-[trblse]{1,2})?)-sm$/, (m) => `${m[1]}-xs`],
+  [/^(shadow|drop-shadow|blur|backdrop-blur|rounded(?:-[trblse]{1,2})?)$/, (m) => `${m[1]}-sm`],
+  [/^outline-none$/, () => "outline-hidden"],
+  [/^ring$/, () => "ring-3"],
+];
 
 // Two classes one class gives, same variants, same value: [first, second, the one class]
 const PAIRS = [
@@ -146,7 +204,10 @@ const PAIRS = [
   ["inset-x", "inset-y", "inset"], ["scale-x", "scale-y", "scale"], ["overflow-x", "overflow-y", "overflow"],
   ["overscroll-x", "overscroll-y", "overscroll"], ["border-t", "border-b", "border-y"],
   ["border-l", "border-r", "border-x"], ["border-x", "border-y", "border"], ["rounded-t", "rounded-b", "rounded"],
-  ["rounded-l", "rounded-r", "rounded"], ["scroll-px", "scroll-py", "scroll-p"], ["scroll-mx", "scroll-my", "scroll-m"],
+  ["rounded-l", "rounded-r", "rounded"], ["rounded-tl", "rounded-tr", "rounded-t"],
+  ["rounded-bl", "rounded-br", "rounded-b"], ["rounded-tl", "rounded-bl", "rounded-l"],
+  ["rounded-tr", "rounded-br", "rounded-r"], ["scroll-px", "scroll-py", "scroll-p"],
+  ["scroll-mx", "scroll-my", "scroll-m"],
 ];
 const MEMBERS = [...new Set(PAIRS.flatMap(([a, b]) => [a, b]))].sort((a, b) => b.length - a.length);
 
@@ -180,8 +241,9 @@ function collapsible(list) {
     .map((i) => [i.from, `${i.before}${i.root}${i.value ? `-${i.value}` : ""}${i.after}`]);
 }
 
-export function check(cfg) {
+export async function check(cfg) {
   const classes = loadIndex(cfg);
+  const ds = await tailwindDesignSystem(cfg);
   const { prefix } = cfg;
   const report = reporter(cfg, "design-system", "design-system findings");
   const withPrefix = (name) => (prefix ? `${prefix}:${name}` : name);
@@ -189,7 +251,8 @@ export function check(cfg) {
   // Theme tokens and custom utilities: Tailwind's default theme, the compiled CSS, then the project's stylesheets
   const tokens = new Map(); // --text-caption -> 0.8125rem; later sources win
   const utilities = new Map(); // field -> its declarations and @apply classes, as written
-  const read = (tree, isCompiled) =>
+  const defined = new Map(); // a project's own token or utility -> the stylesheet that defines it
+  const read = (tree, isCompiled, file) =>
     walk(tree, (n) => {
       if (n.type === "decl" && n.prop.startsWith("--")) {
         const layer = n.parent?.parent;
@@ -198,15 +261,20 @@ export function check(cfg) {
           : n.parent?.type === "atrule" && n.parent.name === "theme";
         const name = prefix && isCompiled ? n.prop.replace(`--${prefix}-`, "--") : n.prop;
         if (inTheme) tokens.set(name, n.value);
+        // `@theme inline` tokens never reach the CSS as variables: their use can't be told from it
+        if (inTheme && file && !/\binline\b/.test(n.parent.params)) defined.set(name, file);
       }
       // A functional utility (`tab-*`) has no single list to repeat
-      if (!isCompiled && n.type === "atrule" && n.name === "utility" && !n.params.endsWith("-*"))
-        utilities.set(n.params, n);
+      if (n.type === "atrule" && n.name === "utility" && !n.params.endsWith("-*")) {
+        if (!isCompiled) utilities.set(n.params, n);
+        if (file) defined.set(`@${n.params}`, file);
+      }
     });
   const defaults = resolveFromProject(cfg, "tailwindcss/theme.css");
   if (defaults) read(parseCss(readSource(defaults)), false);
   read(compiledCss(cfg), true);
-  for (const f of stylesheets(cfg)) read(parseCss(readSource(f)), false);
+  // An excluded stylesheet still gives tokens, but its own are never reported unused
+  for (const f of stylesheets(cfg)) read(parseCss(readSource(f)), false, isSkipped(cfg, f) ? undefined : f);
 
   // Theme names in one namespace (--text-caption, not --text-caption--line-height), each colour with its OKLab
   const namespaces = new Map();
@@ -265,6 +333,14 @@ export function check(cfg) {
         if (!nearest || d < nearest.d) nearest = { cls, token: k, d };
       }
     }
+    for (const [re, valueRe, to] of KEYWORDS) {
+      const m = re.test(root) && value.match(valueRe);
+      const word = m && to(m);
+      // Not every root takes every keyword (`max-w-1/2` on an older Tailwind): the project's Tailwind decides, and
+      // without it the class is suggested but not fixed
+      const cls = word && `${root}-${word}`;
+      if (cls && ds?.valid(withPrefix(cls)) !== false) return { cls, exact: true, fix: Boolean(ds) };
+    }
     if (SPACING.test(root) && isLength(value)) {
       judged = true;
       for (const [k, v] of named("spacing"))
@@ -273,7 +349,7 @@ export function check(cfg) {
       if (step && isLength(step)) {
         const n = rem(value) / rem(step);
         // Tailwind 4 takes any multiple of 0.25 of the step (`p-3`, `p-1.5`)
-        if (Math.abs(n * 4 - Math.round(n * 4)) < 1e-6)
+        if (isWhole(n * 4))
           return { cls: `${root}-${Math.round(n * 4) / 4}`, token: "--spacing", exact: true, fix: true };
       }
     }
@@ -345,15 +421,40 @@ export function check(cfg) {
           report.add({ file, line: lineOf(token), ...finding }, `${token}  ${text}`, token);
           continue;
         }
-        const old = tailwind3(token);
+        const old = outdated(token, ds);
         if (old) {
-          const fix = { at: offsetOf(token), from: token, to: old };
-          const finding = { class: token, suggestion: old, exact: true, token: null, fix };
-          report.add({ file, line: lineOf(token), ...finding }, `${token}  Tailwind 3 syntax: use ${old}`, token);
+          const fix = { at: offsetOf(token), from: token, to: old.to };
+          const finding = { class: token, suggestion: old.to, exact: true, token: null, fix };
+          report.add({ file, line: lineOf(token), ...finding }, `${token}  ${old.why}: use ${old.to}`, token);
+          continue;
+        }
+        if (!cfg.fromV3) continue;
+        const { variants, bare, bang } = splitVariants(token);
+        for (const [re, to] of V3_LOOK) {
+          const m = bare.match(re);
+          if (!m) continue;
+          const look = `${variants}${to(m)}${bang}`;
+          const finding = { class: token, suggestion: look, exact: false, token: null };
+          const text = `${token}  Tailwind 3 name, other CSS in 4: v3's look is ${look}`;
+          report.add({ file, line: lineOf(token), ...finding }, text, token);
+          break;
         }
       }
-      for (const [from, to] of collapsible(list))
-        report.add({ file, line: lineOf(from[0]), classes: from, suggestion: to }, `${from.join(" ")}  use ${to}`);
+      // What a class sets, under any condition
+      const propsOf = (c) => new Set([...(classes.get(c)?.values() ?? [])].flatMap((props) => [...props.keys()]));
+      for (const [from, to] of collapsible(list)) {
+        // Tailwind may lack the class: `w-md h-md` has no `size-md`
+        if (ds && !ds.valid(to)) continue;
+        // Fixed only with Tailwind's word for it, in a list with no template branches (the classes may sit in
+        // different ones), and when no other class on the element sets one of the properties: the swap could change
+        // which of them wins
+        const own = new Set(from.flatMap((c) => [...propsOf(c)]));
+        const alone = list.every((c) => from.includes(c) || ![...propsOf(c)].some((p) => own.has(p)));
+        // The first class becomes the short one, the others go
+        const edits = from.map((c, k) => ({ at: offsetOf(c), from: c, to: k ? "" : to }));
+        const fix = ds && alone && lists.length === 1 ? edits : undefined;
+        report.add({ file, line: lineOf(from[0]), classes: from, suggestion: to, fix }, `${from.join(" ")}  use ${to}`);
+      }
       if (kind === "apply" && bodies.has(list.join(" "))) continue;
       for (const utility of utilityProps.keys()) {
         const name = withPrefix(utility);
@@ -367,10 +468,37 @@ export function check(cfg) {
       }
     }
   }
+
+  // The project's own utilities and tokens that nothing uses. Tailwind writes a utility only when a source uses it, and
+  // a theme variable only when a class or a `var()` reads it. A token also counts as read by a `var(--x)` in a
+  // stylesheet outside the build, and by any `--x` a template or a script names (`style="…"`, `setProperty("--x")`)
+  const written = new Set(classLists(cfg).flatMap((l) => l.lists.flat().map((t) => splitVariants(t).bare)));
+  const varsRead = new Set();
+  for (const text of [cfg.cssText, ...stylesheets(cfg).map(readSource)])
+    for (const m of text.matchAll(/var\(\s*(--[\w-]+)/g)) varsRead.add(m[1]);
+  for (const f of allSources(cfg))
+    if (!f.endsWith(".css")) for (const [name] of readSource(f).matchAll(/--[\w-]+/g)) varsRead.add(name);
+  for (const [name, file] of defined) {
+    const rel = path.relative(cfg.root, file);
+    const src = readSource(file);
+    if (name.startsWith("@")) {
+      const utility = name.slice(1);
+      if (classes.has(withPrefix(utility)) || written.has(utility)) continue;
+      const line = lineIndex(src)(src.search(new RegExp(String.raw`@utility\s+${escapeRe(utility)}\s*\{`)));
+      report.add({ file: rel, line, utility: withPrefix(utility), unused: true }, `@utility ${utility}  never used`);
+      continue;
+    }
+    // Breakpoints and containers are read as values (`@media (width >= 48rem)`), not as variables; a line-height
+    // token (`--text-caption--line-height`) goes with its size
+    if (/^--(breakpoint|container)-|^--[\w-]+--|\*$/.test(name) || tokens.get(name) === "initial") continue;
+    if (varsRead.has(name) || (prefix && varsRead.has(name.replace(/^--/, `--${prefix}-`)))) continue;
+    const line = lineIndex(src)(src.search(new RegExp(String.raw`${escapeRe(name)}\s*:`)));
+    report.add({ file: rel, line, token: name, unused: true }, `${name}  theme token never used`);
+  }
   return report;
 }
 
 if (isMain(import.meta.url)) {
   const cfg = loadConfig();
-  finish(cfg, [check(cfg)]);
+  finish(cfg, [await check(cfg)]);
 }
