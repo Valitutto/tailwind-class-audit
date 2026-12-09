@@ -41,7 +41,6 @@ function declaration(text, parent) {
 }
 
 export function parseCss(css) {
-  css = css.replace(/\/\*[\s\S]*?\*\//g, "");
   const root = { type: "root", nodes: [] };
   const stack = [root];
   let buf = "";
@@ -72,6 +71,13 @@ export function parseCss(css) {
     if (quote) {
       buf += c;
       if (c === quote) quote = null;
+      continue;
+    }
+    // A comment, outside strings: `content: '/*'` opens none
+    if (c === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      if (end === -1) break;
+      i = end + 1;
       continue;
     }
     if (c === '"' || c === "'") {

@@ -166,11 +166,11 @@
   .tw\:relative {
     position: relative;
   }
-  .tw\:top-\[-10px\] {
-    top: -10px;
+  .tw\:top-\[-0\.625rem\] {
+    top: -0.625rem;
   }
-  .tw\:m-\[-4px\] {
-    margin: -4px;
+  .tw\:m-\[-0\.25rem\] {
+    margin: -0.25rem;
   }
   .tw\:hidden {
     display: none;
@@ -188,8 +188,11 @@
   .tw\:p-4 {
     padding: calc(var(--tw-spacing) * 4);
   }
-  .tw\:p-\[8px\] {
-    padding: 8px;
+  .tw\:p-\[0\.5rem\] {
+    padding: 0.5rem;
+  }
+  .tw\:p-\[12px\] {
+    padding: 12px;
   }
 }
 [data-open].tw\:hidden {

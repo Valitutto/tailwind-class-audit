@@ -9,13 +9,14 @@
 //   --input <file>          the entry CSS (`@import "tailwindcss"`); default: the stylesheet under the root that imports
 //                           it. With the project's @tailwindcss/node, dead-classes.mjs asks Tailwind itself which
 //                           classes exist
-//   --fix                   apply the safe fixes (a repeated class, an arbitrary value a step gives exactly, Tailwind 3
-//                           syntax, one shorter class) to the files, then report as usual; never in a list with a
+//   --fix                   apply the safe fixes (a repeated class, an arbitrary value a step gives exactly in the same
+//                           unit, Tailwind 3 syntax, one shorter class) to the files, then report as usual; never in a list with a
 //                           template expression or a branch tag
 //   --from-v3               also report Tailwind 3 names Tailwind 4 compiles to something else (`shadow-sm`, `ring`)
 //   --json                  findings as a JSON array instead of lines
 //   --format github         findings as GitHub Actions annotations (`::warning file=…,line=…::…`)
-// Exit code: 0 nothing found, 1 findings, 2 usage error
+// Exit code: 0 nothing found, 1 findings, 2 usage error (an unknown flag, a stray argument or a switch given a value,
+// `--fix=false`, too). stderr names the scope read: `scope: N changed files` or `scope: whole project`
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -33,13 +34,29 @@ const EXTENSIONS = [
   ".twig", ".njk", ".erb", ".hbs", ".mdx", ".css", ".jinja", ".j2", ".cshtml", ".razor", ".heex", ".ex",
 ];
 
+const VALUED = ["root", "css", "input", "prefix", "include", "exclude", "changed", "format"];
+const SWITCHES = ["fix", "from-v3", "json"];
+
+// A typo (`--chnaged`) or the whole command in one argument (`"--css x --changed main"`) is a usage error: skipped,
+// it would widen the scope to the whole project with nothing in the output to tell
 function flags(argv) {
   const out = {};
+  const fail = (msg) => {
+    const known = [...VALUED.map((f) => `--${f} <value>`), ...SWITCHES.map((f) => `--${f}`)];
+    console.error(`${msg}\nflags: ${known.join(" ")}`);
+    process.exit(2);
+  };
   for (let i = 0; i < argv.length; i++) {
-    const m = argv[i].match(/^--([\w-]+)(?:=(.*))?$/);
-    if (!m) continue;
-    // A flag with no value (`--json`, `--prefix --css x`) is `true` rather than eating the next flag
-    out[m[1]] = m[2] ?? (argv[i + 1] === undefined || argv[i + 1].startsWith("--") ? true : argv[++i]);
+    const m = argv[i].match(/^--([\w-]+)(?:=(.*))?$/s);
+    if (!m) fail(`unexpected argument: ${JSON.stringify(argv[i])}`);
+    if (SWITCHES.includes(m[1])) {
+      // `--fix=false` would read as on and edit the files
+      if (m[2] !== undefined) fail(`--${m[1]} takes no value`);
+      out[m[1]] = true;
+    } else if (VALUED.includes(m[1]))
+      // A flag with no value (`--prefix --css x`) is `true` rather than eating the next flag
+      out[m[1]] = m[2] ?? (argv[i + 1] === undefined || argv[i + 1].startsWith("--") ? true : argv[++i]);
+    else fail(`unknown flag: --${m[1]}`);
   }
   return out;
 }
@@ -188,7 +205,12 @@ export function finish(cfg, reports) {
       console.log(`::warning file=${property(file)},line=${finding.line},title=${check}::${message(text)}`);
     }
   } else for (const { finding, text } of all) console.log(`${finding.file}:${finding.line}  ${text}`);
-  for (const r of reports) console.error(`${r.found.size} ${r.noun} (prefix: ${cfg.prefix || "none"})`);
+  // What was read, so a run on the wrong scope shows
+  console.error(cfg.changed ? `scope: ${cfg.changed.size} changed files` : "scope: whole project");
+  for (const r of reports) {
+    console.error(`${r.found.size} ${r.noun} (prefix: ${cfg.prefix || "none"})`);
+    for (const note of r.notes ?? []) console.error(note);
+  }
   if (cfg.fix) console.error(`${fixed} fixed`);
   process.exitCode = all.length ? 1 : 0;
 }
@@ -231,9 +253,14 @@ function applyFixes(root, findings) {
     // From the end of the file back, so each edit leaves the earlier offsets where they were
     for (const { at, from, to } of taken.sort((a, b) => b.at - a.at)) {
       let [start, end] = [at, at + from.length];
-      // A repeated class goes with the space before it, or after it at the start of a line
+      // A repeated class goes with the space before it, or after it at the start of a line; alone on its line, with
+      // the line
+      const lineStart = src.lastIndexOf("\n", start - 1) + 1;
+      const lineEnd = src.indexOf("\n", end);
       if (!to) {
-        if (/[ \t]/.test(src[start - 1] ?? "")) start--;
+        if (lineEnd !== -1 && !src.slice(lineStart, start).trim() && !src.slice(end, lineEnd).trim())
+          [start, end] = [lineStart, lineEnd + 1];
+        else if (/[ \t]/.test(src[start - 1] ?? "")) start--;
         else if (/[ \t]/.test(src[end] ?? "")) end++;
       }
       src = src.slice(0, start) + to + src.slice(end);

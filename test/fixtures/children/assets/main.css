@@ -1,0 +1,4 @@
+@import "tailwindcss";
+@source "../src";
+@utility btn { padding: 1rem; border-radius: 0.5rem; }
+@utility btn-primary { @apply btn bg-blue-500; }

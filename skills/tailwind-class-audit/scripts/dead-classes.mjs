@@ -5,7 +5,9 @@
 // - with a prefix, a Tailwind class written without it;
 // - a valid class missing from the build (a stale build, a file outside `@source`);
 // - a class that needs another one on the same element to show (`items-center` with no `flex` or `grid`,
-//   `duration-300` with no `transition`, a border, ring or shadow colour with no width).
+//   `duration-300` with no `transition`, a border, ring or shadow colour with no width); what a parent in the
+//   same file gives its children (`*:absolute`, `[&>p]:flex`) counts.
+// - `after:content-['']` beside another `after:` class, which already writes the empty content (`--fix` drops it).
 // With the project's own `@tailwindcss/node` (any Tailwind 4 setup installs it) and its entry CSS, Tailwind itself says
 // which classes exist; without them, only the compiled CSS is read.
 // Usage: node dead-classes.mjs [--css <compiled.css>] [--input <entry.css>] [--prefix <p|none>] [--include a,b]
@@ -70,6 +72,17 @@ const NEEDS = [
   ],
 ];
 
+// Every `before:`/`after:` class writes `content: var(--tw-content)`, and `--tw-content` starts empty: an empty
+// `content-['']` beside another class of the same variants does nothing. Not beside another `content-*` of them
+// (`content-none`): which one wins is conflicts.mjs's
+const EMPTY_CONTENT = "no effect: the pseudo-element's other classes already write the empty content";
+const emptyContent = (c, list) => {
+  const { variants, bare } = splitVariants(c);
+  if (!/^content-\[(''|"")\]$/.test(bare) || !/(^|:)(before|after):$/.test(variants)) return false;
+  const others = list.map(splitVariants).filter((o) => o.variants === variants && o.bare !== bare);
+  return others.length > 0 && !others.some((o) => o.bare.startsWith("content-"));
+};
+
 /** Insert, delete, replace one letter, or swap two neighbours; a digit is a step, not a typo (`gray-1000`) */
 function oneEdit(a, b) {
   const n = Math.min(a.length, b.length);
@@ -104,8 +117,8 @@ export async function check(cfg) {
   const classes = loadIndex(cfg);
   const { prefix } = cfg;
   const report = reporter(cfg, "dead-classes", "dead classes");
-  const add = (file, line, token, verdict) =>
-    report.add({ file, line, class: token, verdict }, `${token}  ${verdict}`, token);
+  const add = (file, line, token, verdict, fix) =>
+    report.add({ file, line, class: token, verdict, fix }, `${token}  ${verdict}`, token);
 
   // Classes the project's other stylesheets define (its own components, a library's), and inline <style> blocks
   const ownClasses = cssClassNames(
@@ -208,16 +221,29 @@ export async function check(cfg) {
     return triggers.get(c);
   };
   const tags = tagStyles(cfg);
-  for (const { file, lists: variants, kind, lineOf, tag, styled, popover, dynamic } of lists) {
+  // The classes that style children (`*:absolute`, `[&>p]:flex`): file -> classes, counted for every element of the
+  // file (which elements are their children the scripts can't tell)
+  const CHILD = /(?:^|:)(?:\*\*?|\[[^\]]*&[^\]]*[>_~+][^\]]*\]):/;
+  const parents = new Map();
+  for (const { file, lists: ls } of lists)
+    for (const t of ls.flat())
+      if (classes.has(t) && CHILD.test(splitVariants(t).variants))
+        parents.set(file, (parents.get(file) ?? new Set()).add(t));
+  for (const { file, lists: variants, kind, lineOf, offsetOf, tag, styled, popover, dynamic } of lists) {
     // Only a whole element's list, every class of it known: a stylesheet class, an inline style or an expression may
     // give what seems missing
     if (kind !== "markup" || dynamic || styled) continue;
     for (const list of variants) {
-      if (!list.every((c) => classes.has(c)) || !list.some((c) => triggered(c).length)) continue;
+      if (!list.every((c) => classes.has(c))) continue;
+      for (const c of list)
+        if (emptyContent(c, list)) add(file, lineOf(c), c, EMPTY_CONTENT, { at: offsetOf(c), from: c, to: "" });
+      if (!list.some((c) => triggered(c).length)) continue;
       // What the classes set, plus what the base layer gives the tag (`hr` has a top border), plus the browser's own
-      // position for a <dialog> or a popover
+      // position for a <dialog> or a popover; a parent in the file counts too
       const decls = [
-        ...list.flatMap((c) => [...classes.get(c).values()].flatMap((props) => [...props])),
+        ...[...list, ...(parents.get(file) ?? [])].flatMap((c) =>
+          [...classes.get(c).values()].flatMap((props) => [...props]),
+        ),
         ...(tags.get(tag) ?? []),
         ...(tag === "dialog" || popover ? [["position", { value: "fixed" }]] : []),
       ];

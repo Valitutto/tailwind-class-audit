@@ -6,6 +6,8 @@
   --color-retired: #123456;
   --color-scripted: #abcdef;
   --color-legacy: #fedcba;
+  --color-brand-old: #FF5500;
+  --color-paper: #fff;
 }
 
 @utility card {

@@ -287,13 +287,17 @@ const TAGS =
 
 // Only the end of a branch closes it: `{% endcomment %}` or `{% endcapture %}` inside an `if` doesn't
 const CLOSE = /^end(?:if|unless|case|for)?$/; // bare `end`: ERB
+const OPEN = /^(if|unless|case|for)$/;
+// A branch tag's keyword: `{%- if x -%}`, `{%~ if x %}` (Twig), `{%+ if x %}` (Jinja) -> `if`, `@endif` -> `endif`;
+// empty for a tag with no word (`{% # note %}`, a Liquid comment)
+const keyword = (tag) => tag.match(/^(?:\{%[-~+]?|@|<%-?|<\?php)\s*(\w+)/)?.[1] ?? "";
 
 // A class value with branch tags is one list per path through them: an `if` and its `else` never meet on the page,
 // at any depth, while sibling blocks do
 export function variants(value) {
   // Odd parts are the tags `split` captured; expressions are stripped from the text between them
   const parts = value.split(TAGS).map((part, k) => (k % 2 ? part : stripExpressions(part)));
-  const tagOf = (k) => (k % 2 ? parts[k].match(/^(?:\{%-?|@|<%-?|<\?php)\s*(\w+)/)[1] : undefined);
+  const tagOf = (k) => (k % 2 ? keyword(parts[k]) : undefined);
   // shortcut: paths cut at 256, so a value with 9+ sibling if/else blocks is checked only in part
   const join = (paths, alts) => paths.flatMap((p) => alts.map((a) => [...p, ...a])).slice(0, 256);
   let i = 0;
@@ -302,8 +306,8 @@ export function variants(value) {
     let paths = [[]];
     for (; i < parts.length; i++) {
       const tag = tagOf(i);
-      if (!tag) paths = join(paths, [parts[i].split(/\s+/).filter(Boolean)]);
-      else if (/^(if|unless|case|for)$/.test(tag)) {
+      if (tag === undefined) paths = join(paths, [parts[i].split(/\s+/).filter(Boolean)]);
+      else if (OPEN.test(tag)) {
         i++;
         const alts = [];
         for (;;) {
@@ -321,6 +325,21 @@ export function variants(value) {
   // A stray `else` or `end…` (unbalanced markup) only separates tokens
   for (; i < parts.length; i++) paths = join(paths, sequence());
   return paths;
+}
+
+/** Classes a value writes only inside a branch tag, never outside (`p-2{% if x %} hidden{% endif %}`: `hidden`) */
+export function branchOnly(value) {
+  const inside = new Set();
+  const outside = new Set();
+  let depth = 0;
+  value.split(TAGS).forEach((part, k) => {
+    if (k % 2) {
+      const tag = keyword(part);
+      if (OPEN.test(tag)) depth++;
+      else if (CLOSE.test(tag)) depth = Math.max(0, depth - 1);
+    } else for (const t of stripExpressions(part).split(/\s+/).filter(Boolean)) (depth ? inside : outside).add(t);
+  });
+  return new Set([...inside].filter((t) => !outside.has(t)));
 }
 
 // class="…", className="…", className={"…"}, class: '…' (Liquid filters, object literals); a `{% %}` or `{{ }}` tag
@@ -358,39 +377,100 @@ function closing(src, open) {
 // each: which of them apply together depends on values the scripts can't see. Comments are matched only to be
 // dropped, so the quote in a `// don't` opens no string
 const LITERAL = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|(["'`])((?:\\.|(?!\1)[^\\])*)\1/g;
-const literals = (text) =>
+export const literals = (text) =>
   [...text.matchAll(LITERAL)].filter((m) => m[1]).map((m) => ({
     index: m.index,
     length: m[0].length,
     tokens: stripExpressions(m[2]).split(/\s+/).filter(Boolean),
   }));
 
+/** A script's text with its comments blanked out (a word in `// a network error` names no element) */
+export const withoutComments = (src) => src.replace(LITERAL, (m, quote) => (quote ? m : " "));
+
+/** The `@utility` whose block is still open at the end of `css`, or undefined */
+function enclosingUtility(css) {
+  const at = css.lastIndexOf("@utility");
+  if (at === -1) return undefined;
+  const m = css.slice(at).match(/^@utility\s+([^\s{]+)\s*\{/);
+  if (!m) return undefined;
+  // A block that closes before the end (`@utility a { … } .btn { @apply … }`) doesn't hold the @apply
+  let depth = 0;
+  for (const c of css.slice(at + m[0].length - 1)) {
+    depth += c === "{" ? 1 : c === "}" ? -1 : 0;
+    if (!depth) return undefined;
+  }
+  return m[1];
+}
+
+/** A built bundle (`app.min.js`, `public/js/app.js` with its source map) repeats the sources' classes at lines nobody
+ *  edits */
+export const isBundle = (file, src) => /\.min\.\w+$/.test(file) || /[#@] sourceMappingURL=/.test(src);
+
+/** Class names scripts add, remove or toggle (`classList.toggle("hidden")`), anywhere in the sources (an inline
+ *  `<script>` too): class -> every file that does it */
+export const toggledClasses = once((cfg) => {
+  const out = new Map();
+  for (const file of allSources(cfg)) {
+    if (file.endsWith(".css")) continue;
+    const src = readSource(file);
+    if (isBundle(file, src)) continue;
+    for (const m of src.matchAll(/classList\.(?:add|remove|toggle|replace)\s*\(([^)]*)\)/g))
+      for (const l of literals(m[1]))
+        for (const t of l.tokens) {
+          if (!out.has(t)) out.set(t, new Set());
+          out.get(t).add(path.relative(cfg.root, file));
+        }
+  }
+  return out;
+});
+
+/** What a script may find an element by, from its attributes: the value of its `id`, `ref` or a `data-*` attribute,
+ *  as a word or the start of an identifier (`empty`, `emptyEl`), and the name of a `data-*` attribute with no value
+ *  (`data-grid`; a valued one, `data-index="3"`, sits on many elements); each as a RegExp source */
+const hooksOf = (attrs) =>
+  [...attrs.matchAll(/\s(id|ref|data-[\w-]+)(?:\s*=\s*(["'])([^"'{}]*)\2|(?=[\s/>]|$))/g)].flatMap((m) =>
+    m[2]
+      ? m[3].split(/\s+/).filter((v) => v.length > 2).map((v) => `${escapeRe(v)}(?:[A-Z]\\w*)?`)
+      : m[1].startsWith("data-") ? [escapeRe(m[1])] : [],
+  );
+
+// A comment on its own line at the end of the text (not one closing a line of code)
+const COMMENT_ABOVE = /(?:^|\n)[ \t]*\/\*(?:(?!\*\/)[\s\S])*\*\/\s*$/;
+
 // An expression in a class attribute: the classes it adds are unknown
 const EXPRESSION = /\{\{|\$\{|<\?(?:php|=)|<%=/;
 // `className={"a " + b}`: a `+` after the string adds classes the scripts can't see. Sticky: no copy of the file's rest
 const JOINED = /\s*\+/y;
-const SCRIPT = /\.(m?[jt]sx?|vue|svelte|astro|mdx|heex|ex)$/;
+export const SCRIPT = /\.(m?[jt]sx?|vue|svelte|astro|mdx|heex|ex)$/;
+// An HTML element's tag, from its `<` to its class attribute: no dash (`<x-button>`, `<my-card>` are components), and
+// lowercase in a component file, where `<Button>` is a component too (`<DIV>` is an element in plain HTML)
+const ELEMENT = /^<[a-z][a-z0-9]*(?:\s[^>]*)?$/;
+const ELEMENT_ANY_CASE = new RegExp(ELEMENT.source, "i");
+// A tag's text with every quoted value emptied: what the values hold (`>`, `hidden`) is no part of the tag
+const unquoted = (tag) => tag.replace(/(["'])[\s\S]*?\1/g, "\"\"");
 // cn() (shadcn), clsx, classnames, cva and tv (variants), tailwind-merge
 const CLASS_CALL = /\b(?:cn|clsx|cx|classnames|classNames|cva|tv|twMerge|twJoin)\s*\(/g;
 // className={…}, class={…} (Svelte), class:list={…} (Astro), when the value isn't a plain string
 const CLASS_EXPRESSION = /\bclass(?:Name|:list)?\s*=\s*\{(?!\s*["'`])/g;
 
-/** @returns {Array<{ file, lists: string[][], kind: "markup" | "expression" | "apply" | "string",
+/** @returns {Array<{ file, line: number, lists: string[][], kind: "markup" | "expression" | "apply" | "string",
  *  offsetOf(token, nth?): number, lineOf(token, nth?): number, tag?: string, styled?: boolean, popover?: boolean,
- *  dynamic?: boolean, branched?: boolean }>}
- *  `offsetOf` and `lineOf` place a token's nth copy in the list (lists span lines); markup lists also give the
- *  element's tag, whether it has a `style` or a `popover` attribute, whether an expression was dropped, and whether
- *  the value has branch tags (with either, `offsetOf` is always -1: no offset is safe to edit) */
+ *  inert?: boolean, focusable?: boolean, dynamic?: boolean, branched?: boolean, utility?: string,
+ *  commented?: boolean, hiddenAttr?: boolean, labelled?: boolean, hooks?: string[],
+ *  inBranch?: Set<string> }>}
+ *  `line` is where the list starts; `offsetOf` and `lineOf` place a token's nth copy in the list (lists span lines);
+ *  markup lists also give the element's tag, whether it has a `style`, `popover`, `inert` or `hidden` attribute,
+ *  whether Tab reaches it, whether it is a field a label shows, what a script would find it by (`hooks`), whether an
+ *  expression was dropped, and whether the value has branch tags (with either, `offsetOf` is always -1: no offset is
+ *  safe to edit); `@apply` lists give the `@utility` they sit in and whether a comment line sits right above them */
 export const classLists = once(readLists);
 
 function readLists(cfg) {
   const out = [];
   const { prefix, root } = cfg;
   for (const file of sourceFiles(cfg)) {
-    // Built bundles (`public/js/app.js`) repeat the sources' classes at lines nobody edits
-    if (/\.min\.\w+$/.test(file)) continue;
     const src = readSource(file);
-    if (/[#@] sourceMappingURL=/.test(src)) continue;
+    if (isBundle(file, src)) continue;
     const rel = path.relative(root, file);
     const ext = path.extname(file);
     const lineAt = lineIndex(src);
@@ -409,7 +489,7 @@ function readLists(cfg) {
       // An expression or a branch tag may hold copies the list doesn't (`{{ x | default: 'p-2' }}`,
       // `{% if size == 'p-2' %}`): no offset is safe to edit, so --fix leaves the list alone
       const offset = extra?.dynamic || extra?.branched ? () => -1 : offsetOf;
-      out.push({ file: rel, lists, kind, ...extra, offsetOf: offset, lineOf });
+      out.push({ file: rel, line: lineAt(index), lists, kind, ...extra, offsetOf: offset, lineOf });
     };
     const pushLiterals = (text, offset) =>
       literals(text).forEach((l) => l.tokens.length && push(offset + l.index, l.length, [l.tokens], "expression"));
@@ -425,8 +505,18 @@ function readLists(cfg) {
     const component = /\.(vue|svelte|astro)$/.test(file);
     const styles = ext === ".css" ? [{ 0: src, index: 0 }] : component ? src.matchAll(STYLE) : [];
     for (const block of styles)
-      for (const m of block[0].matchAll(/@apply\s+([^;]+);/g))
-        push(block.index + m.index, m[0].length, [m[1].trim().split(/\s+/)], "apply");
+      for (const m of block[0].matchAll(/@apply\s+([^;]+);/g)) {
+        const before = block[0].slice(0, m.index);
+        const utility = enclosingUtility(before);
+        push(block.index + m.index, m[0].length, [m[1].trim().split(/\s+/)], "apply", {
+          utility,
+          // a comment on its own line right above the @apply, or above the `@utility … {` that holds it, gives its
+          // reason (not one closing the line before)
+          commented:
+            COMMENT_ABOVE.test(before) ||
+            Boolean(utility && COMMENT_ABOVE.test(before.slice(0, before.lastIndexOf("@utility")))),
+        });
+      }
     if (ext === ".css") continue;
     for (const m of src.matchAll(CLASS_ATTR)) {
       // :class="…" (Vue, Alpine) holds an expression, not a list
@@ -434,22 +524,47 @@ function readLists(cfg) {
       // A JS string building HTML ('<i class="' + (on ? 'is-on' : '') + '">'): the value is code, not a list
       else if (/^\s*["'`]\s*\+|\+\s*["'`]\s*$/.test(m[2])) continue;
       else {
-        const open = src.slice(src.lastIndexOf("<", m.index), m.index);
+        // A `<` with a space or `=` after it is a comparison in an attribute (`x-show="a < b"`), not the tag's start
+        let lt = src.lastIndexOf("<", m.index);
+        while (lt > 0 && /[\s=]/.test(src[lt + 1])) lt = src.lastIndexOf("<", lt - 1);
+        const open = src.slice(lt, m.index);
         const end = m.index + m[0].length;
         // The element's other attributes
         const attrs = open + src.slice(end, src.indexOf(">", end));
+        // The attribute names alone: `hidden` in `aria-label="show hidden items"` is no attribute
+        const names = unquoted(attrs);
+        const id = attrs.match(/\sid\s*=\s*["']([^"']+)["']/)?.[1];
         JOINED.lastIndex = end;
-        // data-menu-open-class="…" holds classes a script toggles on together: checked as one list, but not as the
-        // element's whole list (no "no effect")
-        const kind = src[m.index - 1] === "-" ? "expression" : "markup";
+        // Checked as one list, never as an element's whole list (no "no effect"): data-menu-open-class="…" (classes a
+        // script toggles on together), a component's prop (`<Button className="…">`, `<x-button class="…">`) and a
+        // template argument (`{% render 'x', class: '…' %}`), which the component completes. A `=>` in the tag is an
+        // arrow function, and a `>` in a quoted value a comparison (`x-show="n > 0"`), not its end
+        const element = (SCRIPT.test(file) ? ELEMENT : ELEMENT_ANY_CASE).test(unquoted(open.replace(/=>/g, "")));
+        const kind = element && src[m.index - 1] !== "-" ? "markup" : "expression";
         push(m.index, m[0].length, variants(m[2]), kind, {
           tag: open.match(/^<([\w-]+)/)?.[1]?.toLowerCase(),
           // style="…", and bound: :style / v-bind:style (Vue, Alpine), style:position (Svelte), style={…} (JSX)
           styled: /(?:\s|:)style\b/.test(attrs),
           // the browser's own stylesheet makes a popover `position: fixed`
           popover: /\spopover\b/.test(attrs),
+          inert: /\sinert\b/.test(names),
+          hiddenAttr: /\shidden\b/.test(names),
+          hooks: hooksOf(attrs),
+          // A field inside its <label>, or named by a `for`: the label shows it, Tab must still reach it
+          labelled:
+            /^<(input|select|textarea)\b/i.test(open) &&
+            (src.lastIndexOf("<label", m.index) > src.lastIndexOf("</label", m.index) ||
+              Boolean(id && new RegExp(String.raw`\sfor\s*=\s*["']${escapeRe(id)}["']`).test(src))),
+          // Tab reaches it: an enabled control, a link, or a tabindex other than -1 (which takes any of them off)
+          focusable:
+            !/\stabindex\s*=\s*["']?-/.test(attrs) &&
+            ((/^<(button|select|textarea|summary)\b/i.test(open) && !/\sdisabled\b/.test(attrs)) ||
+              (/^<input\b/i.test(open) && !/\stype\s*=\s*["']?hidden|\sdisabled\b/i.test(attrs)) ||
+              (/^<a\b/i.test(open) && /\shref\b/.test(attrs)) ||
+              /\stabindex\s*=/.test(attrs)),
           dynamic: EXPRESSION.test(m[2]) || JOINED.test(src),
           branched: TAGS.test(m[2]),
+          inBranch: branchOnly(m[2]),
         });
       }
     }

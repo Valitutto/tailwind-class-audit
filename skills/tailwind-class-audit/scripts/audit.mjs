@@ -10,4 +10,4 @@ import * as deadClasses from "./dead-classes.mjs";
 import * as designSystem from "./design-system.mjs";
 
 const cfg = loadConfig();
-finish(cfg, [await deadClasses.check(cfg), conflicts.check(cfg), await designSystem.check(cfg)]);
+finish(cfg, [await deadClasses.check(cfg), await conflicts.check(cfg), await designSystem.check(cfg)]);

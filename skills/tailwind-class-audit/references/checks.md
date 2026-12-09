@@ -1,7 +1,8 @@
 # Checks
 
 Each section: what to look for, how to find it, the fix. The project's design rules decide the values; the greps here
-only find candidates. Run them from the project root over its source folders (`src` below).
+only find candidates. Run them from the project root over the folders that hold templates, set once as an array
+(`DIRS=(src)`, or every folder with markup). On a diff scope, run them on the scope's list instead: `xargs grep -nE '<pattern>' < "$TMP/scope.txt"`.
 
 ## A. Dead classes (`scripts/dead-classes.mjs`)
 
@@ -30,8 +31,10 @@ A class Tailwind doesn't know generates nothing, silently.
   `@tailwindcss/forms` the inputs); `ring-*` colour with no ring width; `ring-offset-*` with no ring or shadow; a
   shadow colour with no shadow; `top-*`, `left-*`, `inset-*` on an element with no `relative`, `absolute`, `fixed` or
   `sticky`; `sticky` with no offset to stick at; `text-ellipsis` with no `overflow-hidden` and `whitespace-nowrap`
-  (`truncate` and `line-clamp-*` give them). Judged only on markup whose every class Tailwind generates, with no expression and no
-  `style` attribute; a display or width coming from a parent's `divide-*` or a framework's JS is still possible. Fix:
+  (`truncate` and `line-clamp-*` give them); `after:content-['']` (or `before:`) beside another class of the same
+  variants, which already writes `content: var(--tw-content)`, empty by default (`--fix` drops it; not beside another
+  `content-*`, a pair `conflicts.mjs` judges). Judged only on markup whose every class Tailwind generates, with no
+  expression and no `style` attribute; a display or width coming from a parent's `divide-*` or a framework's JS is still possible. Fix:
   delete it, or add what it needs if the page shows it should apply (a bug fix: the page changes).
 - **Unused group name:** `group/card` that no `group-*/card:` variant reads, in markup or `@apply`. Fix: delete the
   name (keep a bare `group` if a `group-*:` variant still needs it).
@@ -58,7 +61,8 @@ different, so read the values when a line looks redundant).
   - a base that JS or the template toggles away: `flex hidden` where `hidden` comes and goes;
   - a deliberate override of a custom utility: `card items-center` when `card` sets `items-start`;
   - a partial override: `p-2 pr-3` (`p-2` still sets three sides), `border border-t-2`;
-  - grid placement: `col-span-*` with `col-start-*`, `row-span-*` with `row-start-*` (the span keeps its end);
+  - grid placement: `col-span-*` with `col-start-*`, `row-span-*` with `row-start-*` (the span keeps its end; not
+    reported);
   - gradient stops, a spinner's `border-gray-300 border-t-transparent`.
 - Template branches (`{% if %}` in Liquid, Jinja, Twig, Nunjucks; `@if` in Blade; `<% if %>` in ERB; `<?php if: ?>`)
   count as separate lists. In an expression (`cn(…)`, `clsx(…)`, `cva(…)`, a ternary, Vue `:class`) each string
@@ -67,12 +71,27 @@ different, so read the values when a line looks redundant).
 
 - **Repeated:** the same class twice in one list. `--fix` drops the copy (not across template branches).
 - Logical sides count as physical ones read left to right: `pl-2 ps-4` is reported. An RTL page swaps them.
+- Tags on a line point to a likely "kept" verdict, to confirm, not to accept: `partial: x still sets more` (a partial
+  override; `use <class>` names a split with no extra class, `p-2 px-5` -> `py-2 px-5`, and `--fix` applies it;
+  otherwise say whether a plainer split exists, `p-2 pr-3` against `py-2 pl-2 pr-3`, and keep the shorter),
+  `overrides @utility x` (read what the utility sets at each breakpoint: `wrapper px-4` drops the wrapper's phone
+  padding too), `toggled by <file>` (a script that toggles the class, or with a prefix holds it in any string, a
+  variable's value too, and names the element, outside a comment, by the value of its `id`, `ref` or a `data-*` attribute: open the
+  toggle and check it adds and removes this class on this element), `toggled by ? (class used
+  in: …)` (no toggling script names the element: before removing the base class, look for a script that passes the
+  class through a variable), `set by a template branch` (the winner comes with an `{% if %}`, the loser is always
+  there: check G), `known pattern: …` (an override that is the point of the pair: a side made transparent, the
+  spinner `border-gray-300 border-t-transparent`, padding set again after `not-sr-only`, or a shorthand with one
+  side or axis set again that no single class says, `p-2 pr-3`; these print last of all).
+  Tagged lines print after the untagged ones. An `@apply`
+  inside an `@utility` with a comment on its own line right above it, or above the `@utility … {` line, is not
+  reported: the comment is its reason.
 
 ## C. Cancelled by a stylesheet
 
 A component's own stylesheet, a base layer or a library already sets the property, often with `!important` or
 unlayered (unlayered CSS beats every Tailwind layer). Find: grep the element's non-Tailwind classes in the CSS
-(`grep -rn '\.btn--active' src`). Case: `block` on a button that `.btn--active { display: block !important }`
+(`grep -rn '\.btn--active' "${DIRS[@]}"`). Case: `block` on a button that `.btn--active { display: block !important }`
 already shows; `transition-colors` on a button whose own class sets `transition: none` on purpose (remove the
 utility, keep the rule and its reason). A class set from a template expression (`{{ colors }}`) is still a class:
 find the values it can take and grep those.
@@ -81,12 +100,19 @@ find the values it can take and grep those.
 
 - `inert` stops pointer events, focus and the accessibility tree: `pointer-events-none` (and its
   `data-*:pointer-events-auto`) beside an `inert` toggle adds nothing. An element hidden by `opacity-0` alone is
-  still reachable by Tab: it needs `inert`, not `pointer-events-none`.
+  still reachable by Tab: it needs `inert`, not `pointer-events-none`. `conflicts.mjs` reports `opacity-0` written
+  in the markup of a button, link, field or `tabindex` element with no `inert` attribute, except a field inside its
+  `<label>` or named by a `for` (a custom radio or checkbox: it must stay on the keyboard, never add `inert`) and an
+  element also `invisible`, `hidden`, `sr-only` (unless a variant shows it again: `hidden md:block`) or with a
+  `hidden` attribute; a field with no label gets "check"
+  (decide by hand whether it must stay reachable); by hand: `opacity-0` a
+  script adds (`grep -rn 'classList.*opacity-0' <js folders>`) and `opacity-0` on a wrapper of controls. Fix: `inert`
+  set and removed by the script, and `inert:opacity-0` in place of the toggled class.
 - A toggle to the default value: `opacity-100` added when `opacity-0` comes off, `visible` when `invisible` does.
 - Tailwind 4's preflight sets `[hidden] { display: none !important }`: the `hidden` attribute beats any `display`
   utility, so `flex` on an element with `hidden` applies only once the attribute comes off (that's the usual toggle,
   keep it). `hidden="until-found"` is the exception. Without preflight, the utility wins and the element shows.
-Find: `grep -rn 'inert\|pointer-events\|opacity-100' src` and pair them up.
+Find: `grep -rn 'inert\|pointer-events\|opacity-0\|opacity-100' "${DIRS[@]}"` plus the scripts, and pair them up.
 
 ## E. Off-system values
 
@@ -96,7 +122,10 @@ Every value is one of the project's steps: the `@theme` tokens in its entry CSS,
 `rounded-[10px]`): `use <class>` when a token or a spacing step gives the same value (swap it, after the line-height
 check below), `no theme token` when none does, with the nearest token (bring it to that step, or keep it with a
 comment). Colours are compared in OKLab: a hex value finds an `oklch()` token, `use` when they are the same colour
-(ΔE under 0.5), `nearest` with the ΔE otherwise (about 2 is a just visible difference).
+(ΔE under 0.5), `nearest` with the ΔE otherwise (about 2 is a just visible difference). The same goes for an arbitrary
+container or breakpoint variant (`@[250px]:`, `@max-[14rem]:`, `min-[700px]:`) against the `--container-*` and
+`--breakpoint-*` tokens: a rem width a token gives is a canonical form (fixed, with the project's Tailwind 4.1.15+;
+otherwise `use`, not fixed), a px one is `use` (not fixed: px and rem match only at the browser's default font size).
 
 Also reported, all fixed by `--fix`:
 - an arbitrary value Tailwind 4 writes bare: `z-[50]` is `z-50`, `duration-[250ms]` is `duration-250`,
@@ -109,7 +138,8 @@ Also reported, all fixed by `--fix`:
 - names Tailwind 4.1 renamed, when the project's Tailwind has the new one: `bg-left-top` is `bg-top-left`,
   `object-left-top` is `object-top-left`, `break-words` is `wrap-break-word`.
 
-`--fix` leaves a `text-*` size (its token may carry a line height, see below), a shadow, and any class in a list with a
+`--fix` leaves a `text-*` size (its token may carry a line height, see below), a shadow, a px value for a rem
+step or token (`p-[12px]` for `p-3`: the same only at the browser's default font size), and any class in a list with a
 template expression (`{{ … }}`, `${…}`) or a branch tag (`{% if %}`) to a reader. Tailwind 3
 names that still compile to something else are reported only with `--from-v3`, with the class that keeps v3's look:
 `shadow-sm` is `shadow-xs` in 4, `shadow` is `shadow-sm`, `rounded-sm` is `rounded-xs`, `blur-sm` is `blur-xs`,
@@ -123,16 +153,18 @@ and `--fix` swaps it when no other class on the element sets the same property (
 
 **Never used:** a custom `@utility` no markup, `@apply` or build uses, and a `@theme` token no class and no `var()`
 reads (Tailwind writes a theme variable only when something reads it). Delete it, or keep it with a comment when a
-future page needs it. Not judged: `@theme inline` tokens, breakpoints and containers (read as values, not variables),
-a token built from a string at runtime.
+future page needs it. A token with the value of another of the project's tokens in its namespace names it
+(`--color-blue-800  theme token never used, same value as --color-blue`): keep it when it completes a scale. Not
+judged: `@theme inline` tokens, breakpoints and containers (read as values, not variables), a token built from a
+string at runtime.
 
 The greps below find what the script doesn't judge:
 
 ```sh
-grep -rnoE '\b[a-z:-]*(text|bg|border|ring|w|h|p[xytrbl]?|m[xytrbl]?|gap|rounded|leading|tracking)-\[[0-9.]+(px|rem|em)\]' src   # arbitrary sizes
-grep -rnoE '\b[a-z:-]*(duration|delay)-[0-9]+\b|transition-all|ease-\[|cubic-bezier' src                                         # timings
-grep -rnoE '\b[a-z:-]*(shadow-(sm|md|lg|xl|2xl)|z-[0-9]{3,}|rounded(-[trbl]{1,2})?)["'"'"' ]' src                                   # shadows, z, bare radii
-grep -rnoE '\b[a-z:-]*(text|bg|border)-\[#[0-9a-fA-F]{3,8}\]' src                                                               # raw colours
+grep -rnoE '\b[a-z:-]*(text|bg|border|ring|w|h|p[xytrbl]?|m[xytrbl]?|gap|rounded|leading|tracking)-\[[0-9.]+(px|rem|em)\]' "${DIRS[@]}"   # arbitrary sizes
+grep -rnoE '\b[a-z:-]*(duration|delay)-[0-9]+\b|transition-all|ease-\[|cubic-bezier' "${DIRS[@]}"                                         # timings
+grep -rnoE '\b[a-z:-]*(shadow-(sm|md|lg|xl|2xl)|z-[0-9]{3,}|rounded(-[trbl]{1,2})?)["'"'"' ]' "${DIRS[@]}"                                # shadows, z, bare radii
+grep -rnoE '\b[a-z:-]*(text|bg|border)-\[#[0-9a-fA-F]{3,8}\]' "${DIRS[@]}"                                                                # raw colours
 ```
 
 Then take an inventory of each family and set it against the steps; it catches valid Tailwind classes the
@@ -142,11 +174,13 @@ beside a two-border scale, `text-green-500` where good news has one green):
 ```sh
 for f in 'rounded(-[a-z0-9]+)*' 'shadow(-[a-z0-9]+)*' 'text-(xs|sm|base|lg|[0-9]?xl)' 'duration-[0-9]+' 'z-[0-9]+' \
          '(text|bg|border|ring|fill|stroke)-[a-z]+-[0-9]{2,3}(/[0-9]+)?'; do
-  echo "== $f"; grep -rhoE "\b[a-z:-]*$f\b" src | sed -E 's/^.*://' | sort | uniq -c | sort -rn
+  echo "== $f"; grep -rhoE "\b[a-z:-]*$f\b" "${DIRS[@]}" | sed -E 's/^.*://' | sort | uniq -c | sort -rn
 done
 ```
 
-Also: colours from Tailwind's default palette where the theme defines its own (`slate-600` beside a `gray-*` scale),
+`design-system.mjs` reports a Tailwind grey (`slate`, `zinc`, `neutral`, `stone`, `gray`) beside the one grey the
+theme defines, or beside the grey three quarters of the grey classes use (`slate-600` beside a `gray-*` scale).
+Also: other colours from Tailwind's default palette where the theme defines its own,
 a colour with an opacity modifier (`text-rose-900/80`) or text dimmed with `opacity-60` / `opacity-80` where the
 rules name a secondary text colour,
 steps the rules retire (a team that keeps one grey for secondary text), and a `transition-*` with no timing when the
@@ -174,15 +208,21 @@ comment.
 
 `{% if %}` / `{{ cond ? 'a' : 'b' }}` inside `class`, a class name built from a variable to pick a colour. Fix: an
 attribute set once (`data-state="open"`, `aria-current`) plus variants (`data-[state=open]:…`, `aria-current:…`),
-or one rule keyed by it; JS toggles the attribute, not classes. Find: `grep -rnE 'class="[^"]*(\{%|\{\{|\$\{)' src`.
-On a whole-project run this is usually old debt across dozens of files: count it (`… | wc -l`, `grep -l … | wc -l`)
-and report it as its own task; refactor only the scope's own new or touched lines.
+or one rule keyed by it; JS toggles the attribute, not classes.
+Find: `grep -rnE 'class="[^"]*(\{%|\{\{|\$\{)' "${DIRS[@]}"`. `conflicts.mjs` prints on stderr how many class
+attributes in scope hold branch tags (`{% if %}`, `@if`, `<% if %>`), and in how many files, then each one's
+`file:line`: the judgement stays manual.
+
+Old debt is counted, not skipped: on a diff scope, count the conditionals in every file in scope, not only the
+added lines (`xargs grep -cE 'class="[^"]*(\{%|\{\{)' < "$TMP/scope.txt" | grep -v ':0$'`); on a whole-project run, across the
+project (`… | wc -l`, `grep -l … | wc -l`). Report it as its own task; refactor only the scope's own new or touched
+lines. A line kept for another reason (a toggle, an override) still counts here.
 
 ## H. `prose` where the content isn't free HTML
 
 `prose` styles arbitrary rich text. On structured markup the project writes itself (a list of cards, a field with
 known tags) it brings margins and colours to undo with `prose-*:` modifiers: style the elements directly instead.
-Find: `grep -rn '\bprose\b' src` and check what each one wraps.
+Find: `grep -rn '\bprose\b' "${DIRS[@]}"` and check what each one wraps.
 
 ## I. Doubled lines and resting shadows
 

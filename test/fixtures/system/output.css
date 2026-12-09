@@ -12,6 +12,8 @@
     --spacing: 0.25rem;
     --text-sm: 0.875rem;
     --text-sm--line-height: calc(1.25 / 0.875);
+    --text-lg: 1.125rem;
+    --text-lg--line-height: calc(1.75 / 1.125);
     --default-font-family: var(--font-sans);
     --default-mono-font-family: var(--font-mono);
     --text-caption: 0.8125rem;
@@ -213,6 +215,37 @@
   }
   .text-\[length\:var\(--text-caption\)\] {
     font-size: var(--text-caption);
+  }
+  @media (width < 48rem) {
+    .max-\[48rem\]\:grid {
+      display: grid;
+    }
+  }
+  @media (width >= 700px) {
+    .min-\[700px\]\:hidden {
+      display: none;
+    }
+  }
+  @container (width < 14rem) {
+    .\@max-\[14rem\]\:text-lg\! {
+      font-size: var(--text-lg) !important;
+      line-height: var(--tw-leading, var(--text-lg--line-height)) !important;
+    }
+  }
+  @container (width >= 250px) {
+    .\@\[250px\]\:inline {
+      display: inline;
+    }
+  }
+  @container (width >= 448px) {
+    .\@\[448px\]\:flex {
+      display: flex;
+    }
+  }
+  @container (width >= 28rem) {
+    .\@\[28rem\]\:block {
+      display: block;
+    }
   }
 }
 @property --tw-border-style {

@@ -3,6 +3,8 @@
 // - an arbitrary value (`text-[13px]`, `p-[12px]`, `bg-[#ff5500]`) where a theme token gives the same value, or
 //   where no token does (an off-system size or colour to bring back to a step);
 //   the nearest token is named (colours compared in OKLab, so a hex value finds an `oklch()` token);
+// - an arbitrary container or breakpoint variant (`@[250px]:`, `min-[700px]:`) against the `--container-*` and
+//   `--breakpoint-*` tokens, the same way (not fixed: a px width matches a rem token only at the default font size);
 // - an arbitrary value Tailwind 4 writes bare (`z-[50]` is `z-50`, `bg-[var(--brand)]` is `bg-(--brand)`), and other
 //   Tailwind 3 syntax (`!p-2` is `p-2!`, `flex-shrink-0` is `shrink-0`);
 // - a keyword Tailwind has a class for (`w-[100%]` is `w-full`, `w-[50%]` is `w-1/2`, `h-[100vh]` is `h-screen`), an
@@ -10,10 +12,15 @@
 // - classes one shorter class gives (`w-4 h-4` is `size-4`, `pt-2 pb-2` is `py-2`);
 // - a class list that spells out a custom `@utility` (`rounded border bg-white` when `@utility field` holds them);
 // - a custom `@utility` or `@theme` token of the project's stylesheets that nothing uses;
+// - a Tailwind grey (`slate`, `gray`, `zinc`, `neutral`, `stone`) beside the one grey the project's `@theme` defines,
+//   or, when it defines none, beside the grey three quarters of its grey classes use (`text-slate-600` among `gray-*`);
+// - any other class Tailwind writes another way (`hover:[&[href]]:x` is `hover:[[href]]:x`, `[&>*]:p-2` is `*:p-2`):
+//   Tailwind's own canonical form, the one IntelliSense suggests; needs the project's @tailwindcss/node 4.1.15+;
 // - with --from-v3, a Tailwind 3 name that Tailwind 4 compiles to something else (`shadow-sm`, `rounded`, `ring`).
-// `--fix` swaps the values a step gives exactly, the Tailwind 3 syntax, and one shorter class when Tailwind confirms it
-// and no other class on the element sets the same property; not a `text-*` size (its token may carry a line height)
-// nor a shadow.
+// `--fix` swaps the values a step gives exactly, the Tailwind 3 syntax, the canonical form, and one shorter class when
+// Tailwind confirms it and no other class on the element sets the same property; not a `text-*` size (its token may
+// carry a line height), a shadow, nor a px value for a rem step (`p-[12px]` for `p-3`: the same only at the
+// browser's default font size).
 // Theme tokens come from the `@theme` blocks of every stylesheet under the root, Tailwind's default theme when
 // node_modules has it, and the compiled CSS.
 // Usage: node design-system.mjs [--css <compiled.css>] [--input <entry.css>] [--prefix <p|none>] [--include a,b]
@@ -47,6 +54,15 @@ const NAMED = [
   [/^ease$/, "ease"],
   [/^blur$/, "blur"],
 ];
+// An arbitrary size variant's lead -> the theme namespace it reads and the lead of its named form (`@max-[14rem]:` ->
+// `@max-3xs:`)
+const LEADS = {
+  "@": ["container", "@"],
+  "@min-": ["container", "@"],
+  "@max-": ["container", "@max-"],
+  "min-": ["breakpoint", ""],
+  "max-": ["breakpoint", "max-"],
+};
 const isColor = (v) => /^(#[0-9a-f]{3,8}|(rgb|hsl|oklch|oklab|lab|lch)a?\(|color\()/i.test(v);
 const isLength = (v) => /^-?(\d*\.)?\d+(px|rem)$|^0$/.test(v);
 const rem = (v) => (v === "0" ? 0 : v.endsWith("rem") ? parseFloat(v) : parseFloat(v) / 16);
@@ -58,6 +74,9 @@ const normalize = (v) => {
 };
 const same = (a, b) =>
   isLength(a) && isLength(b) ? Math.abs(rem(a) - rem(b)) < 1e-6 : normalize(a) === normalize(b);
+// px and rem match only at the browser's default font size: a swap between them is reported, never fixed
+const sameUnit = (a, b) =>
+  !isLength(a) || !isLength(b) || rem(a) === 0 || a.endsWith("px") === b.endsWith("px");
 
 /** A colour as OKLab [L, a, b], or null for a value this can't read (`var(…)`, `color-mix(…)`) */
 function oklab(value) {
@@ -327,7 +346,8 @@ export async function check(cfg) {
       for (const [k, v] of named(ns)) {
         const cls = `${root}-${k.slice(ns.length + 3)}`;
         // A text size token may carry its own line height: same size, not the same CSS
-        if (same(v, value)) return { cls, token: k, exact: true, fix: ns !== "text" && ns !== "shadow" };
+        if (same(v, value))
+          return { cls, token: k, exact: true, fix: ns !== "text" && ns !== "shadow" && sameUnit(v, value) };
         if (!isLength(v) || !isLength(value)) continue;
         const d = Math.abs(rem(v) - rem(value));
         if (!nearest || d < nearest.d) nearest = { cls, token: k, d };
@@ -344,18 +364,55 @@ export async function check(cfg) {
     if (SPACING.test(root) && isLength(value)) {
       judged = true;
       for (const [k, v] of named("spacing"))
-        if (same(v, value)) return { cls: `${root}-${k.slice(10)}`, token: k, exact: true, fix: true };
+        if (same(v, value))
+          return { cls: `${root}-${k.slice(10)}`, token: k, exact: true, fix: sameUnit(v, value) };
       const step = tokens.get("--spacing");
       if (step && isLength(step)) {
         const n = rem(value) / rem(step);
         // Tailwind 4 takes any multiple of 0.25 of the step (`p-3`, `p-1.5`)
         if (isWhole(n * 4))
-          return { cls: `${root}-${Math.round(n * 4) / 4}`, token: "--spacing", exact: true, fix: true };
+          return {
+            cls: `${root}-${Math.round(n * 4) / 4}`,
+            token: "--spacing",
+            exact: true,
+            fix: sameUnit(step, value),
+          };
       }
     }
     if (!judged) return null;
     return nearest ? { cls: nearest.cls, token: nearest.token } : {};
   }
+  // An arbitrary container or breakpoint variant (`@[250px]:`, `max-[48rem]:`) against the theme's sizes: the class
+  // with the nearest named variant, its token, and whether it gives the same width; null for any other value (`em`)
+  function sizeVariant(token) {
+    const { variants } = splitVariants(token);
+    const m = variants.match(/(^|:)(@min-|@max-|@|min-|max-)\[([^\]]+)\]:/);
+    if (!m || !isLength(m[3])) return null;
+    const [ns, lead] = LEADS[m[2]];
+    let best = null;
+    for (const [k, v] of named(ns)) {
+      if (!isLength(v)) continue;
+      const d = Math.abs(rem(v) - rem(m[3]));
+      if (!best || d < best.d) best = { name: `${lead}${k.slice(ns.length + 3)}`, token: k, d };
+    }
+    if (!best) return null;
+    const cls = `${token.slice(0, m.index + m[1].length)}${best.name}:${token.slice(m.index + m[0].length)}`;
+    return { variant: `${m[2]}[${m[3]}]`, value: m[3], cls, token: best.token, exact: best.d < 1e-6 };
+  }
+  // Tailwind's canonical spelling of a class (4.1.15+), null when it is already canonical or Tailwind can't say
+  const canonicals = new Map();
+  const canonical = (token) => {
+    if (!ds?.canonicalizeCandidates) return null;
+    if (!canonicals.has(token)) {
+      let out = null;
+      try {
+        // No `rem` option: with it Tailwind would read 16px as 1rem, and the fix would change the CSS
+        out = ds.canonicalizeCandidates([token])[0];
+      } catch {} // a candidate Tailwind can't parse has no canonical form
+      canonicals.set(token, out && out !== token ? out : null);
+    }
+    return canonicals.get(token);
+  };
   // The same arbitrary value comes back across files: judge it once
   const suggestions = new Map();
   const suggest = ({ root, value, hint }) => {
@@ -402,6 +459,29 @@ export async function check(cfg) {
     return used.size >= 2 ? [...used] : null;
   }
 
+  // The project's grey: the one its stylesheets define, else the one most of its grey classes use
+  const greyOf = (token) => {
+    const { variants, bare, bang } = splitVariants(token);
+    const m = bare.match(/^(-?([a-z-]+?))-(slate|gray|zinc|neutral|stone)-(\d+)(\/.+)?$/);
+    return m && COLOR.test(m[2]) ? { variants, root: m[1], family: m[3], step: m[4], mod: m[5] ?? "", bang } : null;
+  };
+  const ownGreys = new Set(
+    [...defined.keys()].flatMap((k) => k.match(/^--color-(slate|gray|zinc|neutral|stone)-/)?.slice(1) ?? []),
+  );
+  let house = ownGreys.size === 1 ? [...ownGreys][0] : null;
+  if (!ownGreys.size) {
+    const uses = new Map();
+    for (const t of classLists(cfg).flatMap((l) => l.lists.flat())) {
+      const g = greyOf(t);
+      if (g) uses.set(g.family, (uses.get(g.family) ?? 0) + 1);
+    }
+    const total = [...uses.values()].reduce((x, y) => x + y, 0);
+    const [top] = [...uses].sort((x, y) => y[1] - x[1]);
+    if (top && top[1] < total && top[1] * 4 >= total * 3) house = top[0];
+  }
+
+  // What a class sets, under any condition
+  const propsOf = (c) => new Set([...(classes.get(c)?.values() ?? [])].flatMap((props) => [...props.keys()]));
   for (const { file, lists, kind, lineOf, offsetOf } of classLists(cfg)) {
     if (kind === "string") continue;
     for (const list of lists) {
@@ -428,6 +508,37 @@ export async function check(cfg) {
           report.add({ file, line: lineOf(token), ...finding }, `${token}  ${old.why}: use ${old.to}`, token);
           continue;
         }
+        const canon = canonical(token);
+        if (canon) {
+          // Tailwind only rewrites a class to one that gives the same CSS
+          const fix = { at: offsetOf(token), from: token, to: canon };
+          const finding = { class: token, suggestion: canon, exact: true, token: null, fix };
+          report.add({ file, line: lineOf(token), ...finding }, `${token}  canonical form: use ${canon}`, token);
+          continue;
+        }
+        // Not fixed: px and rem widths match only at the browser's default font size. A same-rem value Tailwind
+        // already gives as its canonical form, above
+        const size = sizeVariant(token);
+        if (size) {
+          const why = `${size.token}: ${tokens.get(size.token)}`;
+          const text = size.exact
+            ? `use ${size.cls} (${why})`
+            : `no theme token for ${size.value} in ${size.variant}; nearest ${size.cls} (${why})`;
+          const finding = { class: token, suggestion: size.cls, exact: size.exact, token: size.token };
+          report.add({ file, line: lineOf(token), ...finding }, `${token}  ${text}`, token);
+          continue;
+        }
+        const grey = house && greyOf(token);
+        if (grey && grey.family !== house) {
+          // Not fixed: another grey is another colour
+          const to = tokens.has(`--color-${house}-${grey.step}`)
+            ? `${grey.variants}${grey.root}-${house}-${grey.step}${grey.mod}${grey.bang}`
+            : null;
+          const finding = { class: token, suggestion: to, exact: false, token: null };
+          const text = `${token}  Tailwind's ${grey.family} beside the project's ${house}${to ? `: use ${to}?` : ""}`;
+          report.add({ file, line: lineOf(token), ...finding }, text, token);
+          continue;
+        }
         if (!cfg.fromV3) continue;
         const { variants, bare, bang } = splitVariants(token);
         for (const [re, to] of V3_LOOK) {
@@ -440,8 +551,6 @@ export async function check(cfg) {
           break;
         }
       }
-      // What a class sets, under any condition
-      const propsOf = (c) => new Set([...(classes.get(c)?.values() ?? [])].flatMap((props) => [...props.keys()]));
       for (const [from, to] of collapsible(list)) {
         // Tailwind may lack the class: `w-md h-md` has no `size-md`
         if (ds && !ds.valid(to)) continue;
@@ -452,7 +561,7 @@ export async function check(cfg) {
         const alone = list.every((c) => from.includes(c) || ![...propsOf(c)].some((p) => own.has(p)));
         // The first class becomes the short one, the others go
         const edits = from.map((c, k) => ({ at: offsetOf(c), from: c, to: k ? "" : to }));
-        const fix = ds && alone && lists.length === 1 ? edits : undefined;
+        const fix = ds && alone ? edits : undefined;
         report.add({ file, line: lineOf(from[0]), classes: from, suggestion: to, fix }, `${from.join(" ")}  use ${to}`);
       }
       if (kind === "apply" && bodies.has(list.join(" "))) continue;
@@ -469,15 +578,30 @@ export async function check(cfg) {
     }
   }
 
-  // The project's own utilities and tokens that nothing uses. Tailwind writes a utility only when a source uses it, and
-  // a theme variable only when a class or a `var()` reads it. A token also counts as read by a `var(--x)` in a
-  // stylesheet outside the build, and by any `--x` a template or a script names (`style="…"`, `setProperty("--x")`)
+  unusedDefinitions(cfg, report, { classes, defined, tokens, named, withPrefix });
+  return report;
+}
+
+// The project's own utilities and tokens that nothing uses. Tailwind writes a utility only when a source uses it, and
+// a theme variable only when a class or a `var()` reads it. A token also counts as read by a `var(--x)` in a
+// stylesheet outside the build, by any `--x` a template or a script names (`style="…"`, `setProperty("--x")`), and
+// by a class of its own name under any variant or modifier: some utilities write the value in full, never the
+// variable (`md:shadow-flat` for `--shadow-flat`)
+function unusedDefinitions(cfg, report, { classes, defined, tokens, named, withPrefix }) {
+  const { prefix } = cfg;
   const written = new Set(classLists(cfg).flatMap((l) => l.lists.flat().map((t) => splitVariants(t).bare)));
   const varsRead = new Set();
-  for (const text of [cfg.cssText, ...stylesheets(cfg).map(readSource)])
+  for (const text of [cfg.cssText, ...stylesheets(cfg).map(readSource)]) {
     for (const m of text.matchAll(/var\(\s*(--[\w-]+)/g)) varsRead.add(m[1]);
+    // An `@apply` in any stylesheet uses a utility, outside --include too (`assets/main.css`)
+    for (const m of text.matchAll(/@apply\s+([^;]+);/g))
+      for (const t of m[1].trim().split(/\s+/)) written.add(splitVariants(t).bare);
+  }
   for (const f of allSources(cfg))
     if (!f.endsWith(".css")) for (const [name] of readSource(f).matchAll(/--[\w-]+/g)) varsRead.add(name);
+  const classNames = new Set(
+    [...written, ...[...classes.keys()].map((c) => splitVariants(c).bare)].map((c) => c.split("/")[0]),
+  );
   for (const [name, file] of defined) {
     const rel = path.relative(cfg.root, file);
     const src = readSource(file);
@@ -492,10 +616,18 @@ export async function check(cfg) {
     // token (`--text-caption--line-height`) goes with its size
     if (/^--(breakpoint|container)-|^--[\w-]+--|\*$/.test(name) || tokens.get(name) === "initial") continue;
     if (varsRead.has(name) || (prefix && varsRead.has(name.replace(/^--/, `--${prefix}-`)))) continue;
+    if (classNames.has(name.slice(2))) continue;
     const line = lineIndex(src)(src.search(new RegExp(String.raw`${escapeRe(name)}\s*:`)));
-    report.add({ file: rel, line, token: name, unused: true }, `${name}  theme token never used`);
+    // Another of the project's tokens in its namespace with the same value (`--color-blue-800` = `--color-blue`): keep
+    // it to complete a scale, or drop it. Not a Tailwind default: `--color-*: initial` may have removed it
+    const twin = named(name.slice(2).split("-")[0]).find(
+      ([k, v]) => k !== name && defined.has(k) && same(v, tokens.get(name)),
+    )?.[0];
+    report.add(
+      { file: rel, line, token: name, unused: true, sameAs: twin ?? null },
+      `${name}  theme token never used${twin ? `, same value as ${twin}` : ""}`,
+    );
   }
-  return report;
 }
 
 if (isMain(import.meta.url)) {

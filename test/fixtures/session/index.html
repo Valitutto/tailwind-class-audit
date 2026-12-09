@@ -1,0 +1,42 @@
+<a href="/x" class="tw:hover:[&[href]]:ring-blue-500 tw:ring-1">canonical form</a>
+<div class="tw:p-2 tw:pr-3">partial override</div>
+<section class="tw:wrapper tw:px-4">utility override</section>
+<div class="tw:flex tw:hidden" data-grid>toggled by JS</div>
+<div class="tw:block tw:inline">plain conflict</div>
+<button class="tw:opacity-0 tw:transition-opacity">hidden to the eye only</button>
+<button inert class="tw:inert:opacity-0 tw:transition-opacity">inert: fine</button>
+<a href="/y" class="tw:opacity-0 tw:focus:opacity-100">shows on focus: fine</a>
+<div class="tw:opacity-0">not focusable: fine</div>
+<script>document.querySelector("[data-grid]").classList.toggle("tw:hidden", false);</script>
+<i class="tw:py-1">py-1 in the build</i>
+<i class="tw:py-0.5">py-0.5 in the build</i>
+<button disabled class="tw:opacity-0">disabled: fine</button>
+<div data-role="empty" class="tw:flex tw:hidden">toggled by list.js</div>
+<div id="clear" class="tw:flex tw:hidden">no script names it</div>
+<label><input type="radio" name="r" class="tw:absolute tw:opacity-0">custom radio</label>
+<button class="tw:invisible tw:opacity-0">invisible: fine</button>
+<input type="checkbox" class="tw:opacity-0">
+<div class="tw:p-2 tw:px-5">split: py-2</div>
+<div class="tw:py-2 tw:pb-10">split: pt-2</div>
+<div class="tw:sm:gap-2 tw:sm:gap-y-4">split: gap-x-2</div>
+<div class="tw:m-0 tw:mb-4">no one class: margin top, left and right</div>
+<p class="tw:text-gray-600 tw:link-line">house grey</p>
+<p class="tw:text-slate-600">Tailwind's slate</p>
+<label for="c">label by for</label><input id="c" type="checkbox" class="tw:opacity-0">
+<button hidden class="tw:opacity-0">hidden attribute: fine</button>
+<a href="#" class="tw:sr-only tw:opacity-0">sr-only: fine</a>
+<button class="tw:hidden tw:md:block tw:opacity-0">shown again from md</button>
+<div class="tw:p-2 tw:px-5 tw:py-3">p-2 keeps nothing: no class named</div>
+<div data-index="3" class="tw:flex tw:hidden">a valued data-* name is no hook</div>
+<button class="tw:hidden tw:md:absolute tw:opacity-0">md:absolute keeps it hidden: fine</button>
+<button class="tw:invisible tw:md:block tw:opacity-0">md:block leaves it invisible: fine</button>
+<p class="tw:flex{% if closed %} tw:hidden{% endif %}">set by a template branch, not a script</p>
+<div id="details" class="tw:grid tw:hidden">panel.js holds the class in a variable</div>
+<div id="network" class="tw:flex tw:hidden">only a comment in banner.js names it</div>
+<div class="tw:col-span-2 tw:col-start-2">a span with a start: fine</div>
+<div class="tw:border-2 tw:border-gray-300 tw:border-t-transparent tw:rounded-full">spinner: a known pattern</div>
+<a href="#main" class="tw:sr-only tw:focus-within:not-sr-only tw:focus-within:py-4">padding back after not-sr-only</a>
+<div class="tw:p-4 tw:pt-0 tw:pb-2">two sides set again: a known pattern</div>
+<div class="tw:md:shadow-flat/50">a shadow token under a variant: Tailwind writes its value, not the variable</div>
+<a href="#" tabindex="-1" class="tw:opacity-0">tabindex -1 takes a link off Tab: fine</a>
+<button aria-label="show hidden items" class="tw:opacity-0">hidden in another attribute's value</button>

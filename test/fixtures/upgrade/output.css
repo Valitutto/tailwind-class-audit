@@ -209,8 +209,8 @@
   .h-4 {
     height: calc(var(--spacing) * 4);
   }
-  .h-\[16px\] {
-    height: 16px;
+  .h-\[1rem\] {
+    height: 1rem;
   }
   .h-\[100vh\] {
     height: 100vh;
@@ -224,8 +224,8 @@
   .w-6 {
     width: calc(var(--spacing) * 6);
   }
-  .w-\[16px\] {
-    width: 16px;
+  .w-\[1rem\] {
+    width: 1rem;
   }
   .w-\[33\.3\%\] {
     width: 33.3%;
@@ -315,6 +315,27 @@
   .outline-none {
     --tw-outline-style: none;
     outline-style: none;
+  }
+  .after\:absolute::after {
+    content: var(--tw-content);
+    position: absolute;
+  }
+  .after\:inset-0::after {
+    content: var(--tw-content);
+    inset: 0px;
+  }
+  .after\:block::after {
+    content: var(--tw-content);
+    display: block;
+  }
+  .after\:content-\[\'\'\]::after {
+    --tw-content: '';
+    content: var(--tw-content);
+  }
+  .after\:content-none::after {
+    content: var(--tw-content);
+    --tw-content: none;
+    content: none;
   }
 }
 @property --tw-gradient-position {
@@ -428,6 +449,11 @@
   syntax: "*";
   inherits: false;
 }
+@property --tw-content {
+  syntax: "*";
+  initial-value: "";
+  inherits: false;
+}
 @layer properties {
   @supports ((-webkit-hyphens: none) and (not (margin-trim: block))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) {
     *, ::before, ::after, ::backdrop {
@@ -455,6 +481,7 @@
       --tw-ring-offset-color: #fff;
       --tw-ring-offset-shadow: 0 0 #0000;
       --tw-ease: initial;
+      --tw-content: "";
     }
   }
 }

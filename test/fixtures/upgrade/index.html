@@ -12,10 +12,13 @@
 <p class="text-ellipsis overflow-hidden whitespace-nowrap">ellipsis</p>
 <p class="text-ellipsis line-clamp-2">clamped</p>
 <div style="color: var(--color-scripted)">token read by an inline style</div>
-<div class="w-[16px] h-[16px] w-[16px]">overlapping fixes: the per-class ones win</div>
+<div class="w-[1rem] h-[1rem] w-[1rem]">overlapping fixes: the per-class ones win</div>
 <div class="basis-[min-content]">no basis-min in Tailwind</div>
 <div class="top-0" :style="{ position: 'absolute' }">position from a bound style</div>
 <div class="!break-words">4.1 name with Tailwind 3 syntax</div>
 <div class="transition ease-[cubic-bezier(0.4,0,0.2,1)] bg-[hsl(0_0%_100%)]">comma lists and hsl</div>
 <dialog class="top-4 inset-x-0">the browser positions a dialog</dialog>
 <div popover class="top-4 right-4">and a popover</div>
+<a class="relative after:absolute after:inset-0 after:content-['']">empty content, written again</a>
+<span class="after:content-['']">empty content alone</span>
+<p class="after:content-none after:content-[''] after:block">another content class: conflicts.mjs judges the pair</p>

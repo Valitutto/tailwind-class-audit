@@ -1,0 +1,41 @@
+@import "tailwindcss" prefix(tw);
+@source "./";
+
+@utility wrapper {
+  @apply tw:px-2 tw:mx-auto;
+}
+
+@utility text-link {
+  /* tighter than link padding on purpose: sits inside running text */
+  @apply tw:py-1 tw:py-0.5 tw:underline;
+}
+
+.btn {
+  /* a comment outside any @utility: still reported */
+  @apply tw:py-1 tw:py-0.5;
+}
+
+@utility loose-link {
+  @apply tw:py-1 tw:py-0.5;
+}
+
+@utility trailing-comment {
+  text-decoration-thickness: 2px; /* about the line before, not the @apply */
+  @apply tw:py-1 tw:py-0.5;
+}
+
+/* py-0.5 keeps the layout box of a link inside running text */
+@utility link-line {
+  @apply tw:py-1 tw:py-0.5;
+}
+
+@theme {
+  --color-gray-600: #4b5563;
+  --shadow-flat: 0 0 0px 5px rgba(0, 0, 0, 0.07);
+  --shadow-raised: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+
+/* a shadow token only an @apply uses: no .shadow-raised in the build */
+.card {
+  @apply tw:shadow-raised;
+}

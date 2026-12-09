@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectPrefix } from "../skills/tailwind-class-audit/scripts/config.mjs";
-import { variants } from "../skills/tailwind-class-audit/scripts/css-index.mjs";
+import { branchOnly, variants } from "../skills/tailwind-class-audit/scripts/css-index.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scripts = path.join(here, "../skills/tailwind-class-audit/scripts");
@@ -70,7 +70,8 @@ test("conflicts skip composed utilities and separate {% if %} branches", () => {
 test("conflicts name the winner: the rule later in the compiled CSS", () => {
   const out = exec("conflicts.mjs", "plain");
   assert.match(out, /p-2 × px-4 {2}\[padding-right, padding-left\] {2}wins: px-4/);
-  assert.match(out, /mt-2 × mt-4 .* wins: mt-4$/m);
+  // mt-4 comes with a branch, mt-2 is always there: no script to look for
+  assert.match(out, /mt-2 × mt-4 .* wins: mt-4; set by a template branch$/m);
   assert.match(out, /mt-4 × my-4 .* wins: mt-4, same value/);
 });
 
@@ -137,6 +138,7 @@ test("template branches: one list per path, at any depth", () => {
   assert.deepEqual(lists("{% if x %}b{% endif %} {% if y %}c{% endif %}"), ["b c"]);
   assert.deepEqual(lists("{%- case x -%}{%- when 1 -%}b{%- when 2 -%}c{%- endcase -%}"), ["", "b", "c"]);
   assert.deepEqual(lists("a {% else %} b"), ["a b"]);
+  assert.deepEqual([...branchOnly("a {% if x %}b a{% else %}c{% endif %}")], ["b", "c"]);
 });
 
 test("expressions: cn(), cva(), ternaries, Vue, Svelte, Blade @class; a list per literal, comments skipped", () => {
@@ -174,9 +176,30 @@ test("template branches: Blade, ERB and PHP tags split like {% if %}", () => {
   assert.deepEqual(lists("<% if a %>b<% else %>c<% end %>"), ["b", "c"]);
   assert.deepEqual(lists("<?php if ($a): ?>b<?php else: ?>c<?php endif; ?>"), ["b", "c"]);
   assert.deepEqual(lists("@container p-2"), ["@container p-2"]);
+  // whitespace control `~` (Twig) and `+` (Jinja), and a tag with no keyword (a Liquid comment)
+  assert.deepEqual(lists("a {%~ if x ~%}b{%~ else ~%}c{%~ endif ~%}"), ["a b", "a c"]);
+  assert.deepEqual(lists("a {%+ if x %}b{% endif %}"), ["a b"]);
+  assert.deepEqual(lists("a {% # note %} b"), ["a b"]);
 });
 
-test("design system: values a token or spacing step covers, off-system values, a repeated @utility", () => {
+test("conflicts: a class of a functional @utility is its override; an @utility in a comment is none", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-audit-"));
+  fs.writeFileSync(
+    path.join(dir, "input.css"),
+    '/* @utility p-2 { padding: 1px; } */\n.x::before { content: "/*"; }\n' +
+      "@utility tab-* {\n  padding: --value(--spacing);\n}\n/* end */\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "output.css"),
+    ".tab-4 { padding: 1rem; }\n.p-2 { padding: 0.5rem; }\n.px-4 { padding-inline: 1rem; }\n",
+  );
+  fs.writeFileSync(path.join(dir, "index.html"), '<p class="tab-4 p-2">a</p>\n<p class="p-2 px-4">b</p>\n');
+  const out = exec("conflicts.mjs", dir);
+  assert.match(out, /tab-4 × p-2 .*overrides @utility tab-\*/);
+  assert.doesNotMatch(out, /index\.html:2 .*overrides @utility/);
+});
+
+test("design system: values a token or spacing step covers, off-system values and variants, a repeated @utility", () => {
   assert.deepEqual(exec("design-system.mjs", "system").trim().split("\n").sort(), [
     "index.html:1  bg-[#FF5500]  use bg-brand (--color-brand: #ff5500)",
     "index.html:1  p-[12px]  use p-3 (--spacing: 0.25rem)",
@@ -187,6 +210,13 @@ test("design system: values a token or spacing step covers, off-system values, a
     "index.html:2  text-[length:var(--text-caption)]  use text-(length:--text-caption)",
     "index.html:3  rounded border bg-white  repeat @utility field",
     "index.html:5  rounded-full px-2  repeat @utility chip",
+    // container and breakpoint variants: a px width the same as a token is not fixed, a rem one is canonical
+    "index.html:6  @[250px]:inline  no theme token for 250px in @[250px]; nearest @3xs:inline (--container-3xs: 16rem)",
+    "index.html:6  @[28rem]:block  canonical form: use @md:block",
+    "index.html:6  @[448px]:flex  use @md:flex (--container-md: 28rem)",
+    "index.html:6  @max-[14rem]:text-lg!  no theme token for 14rem in @max-[14rem]; nearest @max-3xs:text-lg! (--container-3xs: 16rem)",
+    "index.html:6  max-[48rem]:grid  canonical form: use max-md:grid",
+    "index.html:6  min-[700px]:hidden  no theme token for 700px in min-[700px]; nearest sm:hidden (--breakpoint-sm: 40rem)",
     "input.css:10  @utility field  never used",
     "input.css:6  --color-brand  theme token never used",
     "input.css:7  --radius-card  theme token never used",
@@ -219,6 +249,15 @@ test("a flag with no value: --include keeps the default, --changed and --css are
   assert.throws(() => spawn("conflicts.mjs", "plain", "--changed=--output=x"), /not a flag/);
   // a usage error (exit 2), not a crash that reads as findings (exit 1)
   assert.throws(() => spawn("conflicts.mjs", "plain", "--css"), /--css needs a value/);
+});
+
+test("a typo'd flag or the command in one argument is a usage error, and stderr names the scope", () => {
+  assert.throws(() => spawn("conflicts.mjs", "plain", "--chnaged", "main"), /unknown flag: --chnaged/);
+  assert.throws(() => spawn("conflicts.mjs", "plain", "--changed main --json"), /unexpected argument: "--changed main --json"/);
+  assert.throws(() => spawn("conflicts.mjs", "plain", "--json", "main"), /unexpected argument: "main"/);
+  // read as on, it would edit the files
+  assert.throws(() => spawn("conflicts.mjs", "plain", "--fix=false"), /--fix takes no value/);
+  assert.match(spawn("conflicts.mjs", "plain").stderr, /^scope: whole project$/m);
 });
 
 test("--changed reports only files changed since the base", () => {
@@ -309,13 +348,26 @@ test("audit.mjs: the three checks in one run, --json tags each finding, --fix ap
   }
 });
 
+test("--fix drops a repeated class alone on its line with the line", () => {
+  const dir = copyFixture("polish");
+  try {
+    const page = path.join(dir, "index.html");
+    fs.writeFileSync(page, '<div class="flex\n  flex\n  items-center">x</div>\n');
+    spawn("conflicts.mjs", dir, "--include", "index.html", "--fix");
+    assert.equal(fs.readFileSync(page, "utf8"), '<div class="flex\n  items-center">x</div>\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("regressions: class alone for no-effect, JS-built HTML, end tags in branches, negative values, one-line fixes", () => {
   // no dead class (tw:hidden, tw:group, divide-*), no `+` or `'` repeated, no p-2 × p-4 across {% if %}/{% else %}
   assert.deepEqual(exec("audit.mjs", "regressions").trim().split("\n").sort(), [
-    "index.html:2  tw:m-[-4px]  use tw:-m-1 (--spacing: 0.25rem)",
-    "index.html:2  tw:top-[-10px]  use tw:-top-2.5 (--spacing: 0.25rem)",
-    "index.html:3  tw:p-[8px]  use tw:p-2 (--spacing: 0.25rem)",
-    "index.html:3  tw:p-[8px]  use tw:p-2 (--spacing: 0.25rem)",
+    "index.html:2  tw:m-[-0.25rem]  use tw:-m-1 (--spacing: 0.25rem)",
+    "index.html:2  tw:top-[-0.625rem]  use tw:-top-2.5 (--spacing: 0.25rem)",
+    "index.html:3  tw:p-[0.5rem]  use tw:p-2 (--spacing: 0.25rem)",
+    "index.html:3  tw:p-[0.5rem]  use tw:p-2 (--spacing: 0.25rem)",
+    "index.html:6  tw:p-[12px]  use tw:p-3 (--spacing: 0.25rem)",
   ]);
   const dir = copyFixture("regressions");
   try {
@@ -323,6 +375,8 @@ test("regressions: class alone for no-effect, JS-built HTML, end tags in branche
     const lines = fs.readFileSync(path.join(dir, "index.html"), "utf8").split("\n");
     assert.equal(lines[1], '<div class="tw:relative tw:-m-1 tw:-top-2.5"></div>');
     assert.equal(lines[2], '<div class="tw:p-2"><span class="tw:p-2"></span></div>');
+    // px and rem match only at the browser's default font size: reported, not fixed
+    assert.equal(lines[5], '<div class="tw:p-[12px]">px: reported, not fixed</div>');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -375,14 +429,18 @@ test("upgrade: keywords, arbitrary modifiers, 4.1 names, --from-v3, rounded corn
     "index.html:5  rounded-tl-lg rounded-tr-lg  use rounded-t-lg",
     "index.html:5  w-4 h-4  use size-4",
     "index.html:6  w-4 h-4  use size-4",
-    "index.html:15  h-[16px]  use h-4 (--spacing: 0.25rem)",
-    "index.html:15  w-[16px] h-[16px]  use size-[16px]",
-    "index.html:15  w-[16px]  use w-4 (--spacing: 0.25rem)",
+    "index.html:15  h-[1rem]  use h-4 (--spacing: 0.25rem)",
+    "index.html:15  w-[1rem] h-[1rem]  use size-[1rem]",
+    "index.html:15  w-[1rem]  use w-4 (--spacing: 0.25rem)",
     "index.html:18  !break-words  renamed in Tailwind 4.1: use wrap-break-word!",
     "index.html:19  bg-[hsl(0_0%_100%)]  use bg-white (--color-white: #fff, ΔE 0.0)",
     "index.html:19  ease-[cubic-bezier(0.4,0,0.2,1)]  use ease-in-out (--ease-in-out: cubic-bezier(0.4, 0, 0.2, 1))",
-    "input.css:15  @utility never-used  never used",
+    "input.css:17  @utility never-used  never used",
     "input.css:6  --color-retired  theme token never used",
+    // a token with the value of another of the project's tokens in its namespace says which (#FF5500 is #ff5500)
+    "input.css:9  --color-brand-old  theme token never used, same value as --color-brand",
+    // not a Tailwind default (#fff is --color-white): the project may have reset the namespace
+    "input.css:10  --color-paper  theme token never used",
   ].sort());
   // without --from-v3, the v3 names are Tailwind 4 classes like any other
   assert.doesNotMatch(exec("design-system.mjs", "upgrade"), /v3's look/);
@@ -454,9 +512,41 @@ test("--include a file, a dangling symlink, data-*-class toggles", () => {
   }
 });
 
-test("no effect: offsets with no position, sticky with no offset, ellipsis with no overflow", () => {
+test("no effect: a component's classes (a prop, a dashed tag) or a template argument are not an element's whole list", () => {
+  const dir = copyFixture("edges");
+  const sub = path.join(dir, "sub");
+  fs.mkdirSync(sub);
+  // the component adds `flex` itself; the plain element is still judged, an arrow function in its attributes too
+  fs.writeFileSync(
+    path.join(sub, "App.jsx"),
+    'export const A = () => <Button className="items-center">x</Button>;\n' +
+      'export const B = () => <div onClick={() => go()} className="items-center">x</div>;\n',
+  );
+  fs.writeFileSync(
+    path.join(sub, "hero.liquid"),
+    "<div>{% render 'button', class: 'items-center' %}</div>\n<script>const o = { class: 'items-center' };</script>\n",
+  );
+  // a component with a dash (Blade, Vue) is no element; an uppercase tag in plain markup is one
+  fs.writeFileSync(
+    path.join(sub, "page.blade.php"),
+    '<x-button class="items-center">x</x-button>\n<my-card class="items-center"></my-card>\n<DIV class="items-center"></DIV>\n',
+  );
+  try {
+    assert.deepEqual(run("dead-classes.mjs", dir, "--include", "sub"), [
+      `${path.join("sub", "App.jsx")}:2  items-center`,
+      `${path.join("sub", "page.blade.php")}:3  items-center`,
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("no effect: offsets with no position, sticky with no offset, ellipsis with no overflow, empty content again", () => {
   assert.deepEqual(run("dead-classes.mjs", "upgrade"), [
     "index.html:11  text-ellipsis",
+    // not the lone after:content-[''] of line 23: it is the class that makes the pseudo-element; not line 24's,
+    // beside after:content-none
+    "index.html:22  after:content-['']",
     "index.html:7  left-0",
     "index.html:7  top-0",
     "index.html:9  sticky",
@@ -478,6 +568,8 @@ test("--fix: keywords, modifiers, renames, one shorter class unless another clas
     assert.match(lines[14], /class="w-4 h-4"/);
     assert.match(lines[15], /class="basis-\[min-content\]"/);
     assert.match(lines[17], /class="wrap-break-word!"/);
+    assert.match(lines[21], /class="relative after:absolute after:inset-0"/);
+    assert.match(lines[22], /class="after:content-\['']"/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -500,4 +592,102 @@ test("--format github: a --root in a subfolder of the repository gives paths fro
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("session: canonical form, partial and @utility overrides, JS toggles, opacity-0 without inert, a commented @apply", () => {
+  const out = (script) => exec(script, "session").trim().split("\n").sort();
+  const conflicts = spawn("conflicts.mjs", "session");
+  const lines = conflicts.stdout.trim().split("\n");
+  assert.deepEqual([...lines].sort(), [
+    // the script that names the element, not the first one that toggles the class
+    "index.html:14  tw:flex × tw:hidden  [display]  wins: tw:hidden; toggled by list.js",
+    "index.html:15  tw:flex × tw:hidden  [display]  wins: tw:hidden; toggled by ? (class used in: banner.js, index.html, list.js)",
+    // a field with no label; the radio inside its <label> and the invisible button are fine
+    "index.html:18  tw:opacity-0  check: a field hidden from the eye only; inert would take it off the keyboard too",
+    "index.html:19  tw:p-2 × tw:px-5  [padding-right, padding-left]  wins: tw:px-5; partial: tw:p-2 still sets more, use tw:py-2",
+    "index.html:2  tw:p-2 × tw:pr-3  [padding-right]  wins: tw:pr-3; partial: tw:p-2 still sets more; known pattern: one side set again",
+    "index.html:20  tw:py-2 × tw:pb-10  [padding-bottom]  wins: tw:pb-10; partial: tw:py-2 still sets more, use tw:pt-2",
+    "index.html:21  tw:sm:gap-2 × tw:sm:gap-y-4  [row-gap]  wins: tw:sm:gap-y-4; partial: tw:sm:gap-2 still sets more, use tw:sm:gap-x-2   when @media (width >= 40rem) | &",
+    // m-0 still sets three sides: no one class says that, so the shorthand set again on one side is idiomatic
+    "index.html:22  tw:m-0 × tw:mb-4  [margin-bottom]  wins: tw:mb-4; partial: tw:m-0 still sets more; known pattern: one side set again",
+    // no :25-27 (a label's `for`, a hidden attribute, sr-only); md:block shows :28 again, not :31-32
+    "index.html:28  tw:opacity-0  hides a focusable element from the eye only: add inert (and tw:inert:opacity-0)",
+    // p-2 keeps nothing once px-5 and py-3 win: no class to name
+    "index.html:29  tw:p-2 × tw:px-5  [padding-right, padding-left]  wins: tw:px-5; partial: tw:p-2 still sets more",
+    "index.html:29  tw:p-2 × tw:py-3  [padding-top, padding-bottom]  wins: tw:py-3; partial: tw:p-2 still sets more",
+    "index.html:3  tw:wrapper × tw:px-4  [padding-left, padding-right]  wins: tw:px-4; partial: tw:wrapper still sets more; overrides @utility wrapper",
+    // banner.js names `data-index`, but a valued data-* attribute is no hook
+    "index.html:30  tw:flex × tw:hidden  [display]  wins: tw:hidden; toggled by ? (class used in: banner.js, index.html, list.js)",
+    // hidden comes with the {% if %}: no script to look for
+    "index.html:33  tw:flex × tw:hidden  [display]  wins: tw:hidden; set by a template branch",
+    // panel.js holds the class in a variable, outside classList, and names the element
+    "index.html:34  tw:grid × tw:hidden  [display]  wins: tw:hidden; toggled by panel.js",
+    // banner.js says "network" only in a comment; no :36, a span with a start
+    "index.html:35  tw:flex × tw:hidden  [display]  wins: tw:hidden; toggled by ? (class used in: banner.js, index.html, list.js)",
+    // known patterns: tagged, printed after every other tagged line
+    "index.html:37  tw:border-gray-300 × tw:border-t-transparent  [border-top-color]  wins: tw:border-t-transparent; partial: tw:border-gray-300 still sets more; known pattern: a side made transparent",
+    "index.html:38  tw:focus-within:not-sr-only × tw:focus-within:py-4  [padding-top, padding-bottom]  wins: tw:focus-within:py-4; partial: tw:focus-within:not-sr-only still sets more; known pattern: set again after not-sr-only   when | &:focus-within",
+    // p-4 still keeps padding-right: both sides set again are a known pattern
+    "index.html:39  tw:p-4 × tw:pb-2  [padding-bottom]  wins: tw:pb-2; partial: tw:p-4 still sets more; known pattern: one side set again",
+    "index.html:39  tw:p-4 × tw:pt-0  [padding-top]  wins: tw:pt-0; partial: tw:p-4 still sets more; known pattern: one side set again",
+    "index.html:4  tw:flex × tw:hidden  [display]  wins: tw:hidden; toggled by index.html",
+    // no :41, a tabindex of -1; "hidden" in another attribute's value is no hidden attribute
+    "index.html:42  tw:opacity-0  hides a focusable element from the eye only: add inert (and tw:inert:opacity-0)",
+    "index.html:5  tw:block × tw:inline  [display]  wins: tw:inline",
+    "index.html:6  tw:opacity-0  hides a focusable element from the eye only: add inert (and tw:inert:opacity-0)",
+    // no input.css:28: the comment above `@utility link-line` gives its reason
+    "input.css:15  tw:py-1 × tw:py-0.5  [padding-top, padding-bottom]  wins: tw:py-1",
+    "input.css:19  tw:py-1 × tw:py-0.5  [padding-top, padding-bottom]  wins: tw:py-1",
+    "input.css:24  tw:py-1 × tw:py-0.5  [padding-top, padding-bottom]  wins: tw:py-1",
+  ]);
+  // tagged lines print after the plain ones; stderr counts the class attributes with template conditionals
+  const at = (line) => lines.findIndex((l) => l.startsWith(`index.html:${line} `));
+  assert.ok(at(5) < at(19), "plain conflict (:5) before the partial one (:19)");
+  assert.ok(at(19) < at(2), "partial with no pattern (:19) before the known pattern (:2)");
+  assert.ok(at(4) < at(37) && at(35) < at(37), "known patterns (:37) after the other tagged lines");
+  assert.match(conflicts.stderr, /^1 class attributes with template conditionals in 1 files.*\n  index\.html:33$/m);
+  assert.deepEqual(out("design-system.mjs"), [
+    "index.html:1  tw:hover:[&[href]]:ring-blue-500  canonical form: use tw:hover:[[href]]:ring-blue-500",
+    "index.html:24  tw:text-slate-600  Tailwind's slate beside the project's gray: use tw:text-gray-600?",
+    "input.css:18  @utility loose-link  never used",
+    "input.css:22  @utility trailing-comment  never used",
+    "input.css:8  @utility text-link  never used",
+    // no --shadow-flat (md:shadow-flat/50) or --shadow-raised (an @apply): Tailwind writes a shadow's value, not its
+    // variable
+  ]);
+  const dir = copyFixture("session");
+  try {
+    spawn("audit.mjs", dir, "--fix");
+    const lines = fs.readFileSync(path.join(dir, "index.html"), "utf8").split("\n");
+    assert.equal(lines[0], '<a href="/x" class="tw:hover:[[href]]:ring-blue-500 tw:ring-1">canonical form</a>');
+    assert.deepEqual(
+      lines.slice(18, 22).map((l) => l.match(/class="([^"]*)"/)[1]),
+      ["tw:py-2 tw:px-5", "tw:pt-2 tw:pb-10", "tw:sm:gap-x-2 tw:sm:gap-y-4", "tw:m-0 tw:mb-4"],
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('without a prefix, a plain string in a script is no toggle: style.overflow = "hidden"', () => {
+  const dir = copyFixture("polish");
+  try {
+    fs.appendFileSync(path.join(dir, "index.html"), '<div id="menu" class="flex hidden">x</div>\n');
+    fs.writeFileSync(path.join(dir, "menu.js"), 'document.getElementById("menu").style.overflow = "hidden";\n');
+    const out = exec("conflicts.mjs", dir, "--prefix", "none");
+    assert.match(out, /^index\.html:\d+  flex × hidden  \[display\]  wins: hidden$/m);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a parent's child variant, an @apply outside --include, a comment marker in a CSS string", () => {
+  // `*:absolute` and `[&>p]:flex` give the children what they need, not a transition; `@apply btn` in assets/ uses
+  // btn; `content-['/*']` opens no comment, so the class after it is in the build; a `>` or `<` in an attribute
+  // value keeps the element markup
+  assert.deepEqual(run("audit.mjs", "children", "--include", "src"), [
+    "src/alone.html:1  top-0",
+    "src/alone.html:2  top-0",
+    "src/index.html:6  duration-300",
+  ]);
 });
